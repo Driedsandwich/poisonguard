@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {AbstractCallback} from "reactive-lib/abstract-base/AbstractCallback.sol";
+import {AddressSet} from "./AddressSet.sol";
+
+interface IERC20Transfer {
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+contract PoisonGuardVault is AbstractCallback {
+    using AddressSet for AddressSet.Set;
+
+    error InvalidConfiguration();
+    error OwnerOnly();
+    error DeniedRecipient(address recipient);
+    error InvalidRecipient();
+    error TokenTransferFailed();
+    error RecipientNotDenied(address recipient);
+    error DelayPending(uint64 availableAt);
+
+    struct Observation {
+        bytes32 txHash;
+        uint256 logIndex;
+        uint256 amount;
+        address token;
+        uint64 chainId;
+    }
+
+    struct Denial {
+        Observation origin;
+        address matched;
+        uint64 liftAfter;
+        uint8 reason;
+    }
+
+    event Sent(address indexed token, address indexed recipient, uint256 amount);
+    event Denied(
+        address indexed recipient,
+        address indexed matched,
+        bytes32 indexed originTxHash,
+        uint64 originChainId,
+        uint256 originLogIndex,
+        uint8 reason,
+        uint64 liftAfter
+    );
+    event DenialLifted(address indexed recipient);
+    event TrustMirrored(address indexed recipient, bool trusted, uint64 version);
+
+    address public immutable owner;
+    address public immutable callbackProxy;
+    address public immutable reactiveDeployer;
+    uint64 public immutable denialDelay;
+    uint8 public immutable prefixDigits;
+    uint8 public immutable suffixDigits;
+
+    AddressSet.Set private deniedRecipients;
+    AddressSet.Set private trustedRecipients;
+    mapping(address => Denial) private denials;
+    mapping(bytes32 => bool) private processedAlerts;
+
+    uint64 public latestTrustVersion;
+    uint64 public receivedTrustUpdates;
+    mapping(uint64 => bool) private seenTrustUpdate;
+    mapping(address => uint64) private recipientTrustVersion;
+
+    constructor(address owner_, address proxy, uint64 delay, uint8 prefix, uint8 suffix) AbstractCallback(proxy) {
+        if (
+            owner_ == address(0) || proxy == address(0) || delay == 0 || prefix == 0 || suffix == 0
+                || uint256(prefix) + suffix >= 40
+        ) revert InvalidConfiguration();
+        owner = owner_;
+        callbackProxy = proxy;
+        reactiveDeployer = msg.sender;
+        denialDelay = delay;
+        prefixDigits = prefix;
+        suffixDigits = suffix;
+    }
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert OwnerOnly();
+        _;
+    }
+
+    function send(address token, address to, uint256 amount) external onlyOwner {
+        if (deniedRecipients.contains(to)) revert DeniedRecipient(to);
+        if (to == address(0) || to == address(this) || to == owner) revert InvalidRecipient();
+        if (token == address(0) || token.code.length == 0) revert TokenTransferFailed();
+
+        // A failed token call reverts this log with the rest of the send.
+        emit Sent(token, to, amount);
+        (bool ok, bytes memory result) = token.call(abi.encodeCall(IERC20Transfer.transfer, (to, amount)));
+        if (!ok || (result.length != 0 && (result.length != 32 || abi.decode(result, (uint256)) != 1))) {
+            revert TokenTransferFailed();
+        }
+    }
+
+    function deny(address rvmId, address recipient, address matched, uint8 reason, Observation calldata origin)
+        external
+        authorizedSenderOnly
+        rvmIdOnly(rvmId)
+    {
+        bytes32 alert = keccak256(abi.encode(origin.chainId, origin.txHash, origin.logIndex));
+        if (processedAlerts[alert]) return;
+        processedAlerts[alert] = true;
+        if (deniedRecipients.contains(recipient)) return;
+
+        // Unix timestamps fit in uint64 on the supported chains.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 liftAfter = uint64(block.timestamp) + denialDelay;
+        denials[recipient] = Denial(origin, matched, liftAfter, reason);
+        deniedRecipients.add(recipient);
+        emit Denied(recipient, matched, origin.txHash, origin.chainId, origin.logIndex, reason, liftAfter);
+    }
+
+    function lift(address recipient) external onlyOwner {
+        if (!deniedRecipients.contains(recipient)) revert RecipientNotDenied(recipient);
+        uint64 liftAfter = denials[recipient].liftAfter;
+        // The lock is expressed in elapsed time across chains with different block times.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (block.timestamp < liftAfter) revert DelayPending(liftAfter);
+
+        deniedRecipients.remove(recipient);
+        emit DenialLifted(recipient);
+    }
+
+    function syncTrust(address rvmId, address recipient, bool trusted, uint64 version)
+        external
+        authorizedSenderOnly
+        rvmIdOnly(rvmId)
+    {
+        if (version == 0 || seenTrustUpdate[version]) return;
+        seenTrustUpdate[version] = true;
+        ++receivedTrustUpdates;
+        if (version > latestTrustVersion) latestTrustVersion = version;
+
+        if (version <= recipientTrustVersion[recipient]) return;
+        recipientTrustVersion[recipient] = version;
+        if (trusted) trustedRecipients.add(recipient);
+        else trustedRecipients.remove(recipient);
+        emit TrustMirrored(recipient, trusted, version);
+    }
+
+    function denial(address recipient) external view returns (bool active, Denial memory detail) {
+        return (deniedRecipients.contains(recipient), denials[recipient]);
+    }
+
+    function deniedPage(uint256 start, uint256 limit) external view returns (address[] memory) {
+        return deniedRecipients.page(start, limit);
+    }
+
+    function trustedPage(uint256 start, uint256 limit) external view returns (address[] memory) {
+        return trustedRecipients.page(start, limit);
+    }
+}
