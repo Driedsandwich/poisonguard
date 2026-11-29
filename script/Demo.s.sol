@@ -1,9 +1,34 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity 0.8.29;
 
 import {AddressBook} from "../src/AddressBook.sol";
 import {PoisonGuardVault} from "../src/PoisonGuardVault.sol";
-import {TestnetDeployment} from "./Deploy.s.sol";
+
+interface VmDeploy {
+    function envAddress(string calldata name) external view returns (address);
+    function envUint(string calldata name) external view returns (uint256);
+    function addr(uint256 privateKey) external pure returns (address);
+    function readFile(string calldata path) external view returns (string memory);
+    function parseJsonUint(string calldata json, string calldata key) external pure returns (uint256);
+    function startBroadcast(uint256 privateKey) external;
+    function stopBroadcast() external;
+}
+
+abstract contract TestnetDeployment {
+    VmDeploy internal constant VM = VmDeploy(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    error WrongChain(uint256 actual);
+    error InvalidSetting();
+
+    function _requireDestination(string memory config) internal view {
+        if (
+            block.chainid == VM.parseJsonUint(config, ".destinations.baseSepolia.chainId")
+                || block.chainid == VM.parseJsonUint(config, ".destinations.ethereumSepolia.chainId")
+                || block.chainid == VM.parseJsonUint(config, ".destinations.unichainSepolia.chainId")
+        ) return;
+        revert WrongChain(block.chainid);
+    }
+}
 
 contract DemoToken {
     string public constant name = "PoisonGuard Test Token";
@@ -50,7 +75,7 @@ abstract contract DemoFixture is TestnetDeployment {
     address internal constant SIMILAR = address(bytes20(hex"127654000000000000000000000000000000bb55"));
 
     function _vault() internal view returns (PoisonGuardVault vault) {
-        _chainKey(VM.readFile("config/chains.json"));
+        _requireDestination(VM.readFile("config/chains.json"));
         vault = PoisonGuardVault(payable(VM.envAddress("DEMO_VAULT_ADDRESS")));
         if (vault.prefixDigits() != 2 || vault.suffixDigits() != 2) revert InvalidSetting();
     }

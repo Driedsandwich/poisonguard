@@ -1,26 +1,27 @@
 # PoisonGuard
 Reactive Network hackathon entry for **Set It and Forget It**.
 
-PoisonGuard watches ERC-20 transfer logs involving one wallet on Base Sepolia, Ethereum Sepolia and Unichain Sepolia. Address poisoning puts lookalike recipients in a wallet's history through zero-value transfers, dust or fabricated token logs. A vault checks its local copy of the trusted contacts before sending. When the ReactVM observes a lookalike, it also asks the three vaults to deny that address and record the observation. A read-only CLI and MCP server give people and agents the match and transaction evidence before they send.
+PoisonGuard watches ERC-20 transfer logs involving one wallet on Base Sepolia, Ethereum Sepolia and Unichain Sepolia. Address poisoning puts lookalike recipients in a wallet's history through zero-value transfers, dust or fabricated token logs. A vault checks its local copy of the trusted contacts before sending. When the detector on Lasna observes a lookalike, it requests a denial with the observation details for all three vaults. A read-only CLI and MCP server give people and agents the match and transaction evidence before they send.
 
 ## Why Reactive Network
 
-One ReactVM instance keeps the contact list and evaluates logs from three chains. Reactive Network subscribes to the source events and routes the resulting callbacks to each vault. The owner can run this continuously with funded contracts and no service to host. A cron job or keeper would need its own cross-chain log ingestion, shared state, sender credentials and reliable delivery to each vault. Here the detection and callback decisions execute in the ReactVM, and the vaults authorize the Reactive callback proxies and the specific RVM ID.
+One `PoisonGuardReactive` contract on Reactive Network Omni keeps the contact list and evaluates logs from three chains. The Lasna system contract at `0x8888888888888888888888888888888888888888` invokes `react()` for matching subscriptions and routes the requested callbacks. The subscriptions, contact state and routing let a funded deployment run continuously without a separately hosted service. Each vault authenticates its local callback proxy and the immutable address of the Lasna detector.
 
 ```mermaid
 flowchart LR
     A["Base Sepolia<br/>Transfer, AddressBook, Sent, DenialLifted"]
     B["Ethereum Sepolia<br/>Transfer, AddressBook, Sent, DenialLifted"]
     C["Unichain Sepolia<br/>Transfer, AddressBook, Sent, DenialLifted"]
-    S["Lasna<br/>Registers 18 subscriptions"]
-    R["ReactVM<br/>Contact set and lookalike detection"]
-    A --> R
-    B --> R
-    C --> R
-    S --> R
-    R -->|"Deny or trust update"| VA["Base Sepolia<br/>Proxy → vault"]
-    R -->|"Deny or trust update"| VB["Ethereum Sepolia<br/>Proxy → vault"]
-    R -->|"Deny or trust update"| VC["Unichain Sepolia<br/>Proxy → vault"]
+    S["Omni system contract<br/>18 subscriptions and callback routing"]
+    R["Lasna detector<br/>Contact set and lookalike detection"]
+    A --> S
+    B --> S
+    C --> S
+    S -->|"react()"| R
+    R -->|"Callback request"| S
+    S -->|"Deny or trust update"| VA["Base Sepolia<br/>Proxy → vault"]
+    S -->|"Deny or trust update"| VB["Ethereum Sepolia<br/>Proxy → vault"]
+    S -->|"Deny or trust update"| VC["Unichain Sepolia<br/>Proxy → vault"]
     VA --> T["Read-only CLI and MCP"]
     VB --> T
     VC --> T
@@ -29,11 +30,11 @@ flowchart LR
 ## How the guard works
 
 - Each chain has two `Transfer` filters with a wildcard emitter, one for the owner in topic 1 and one for the owner in topic 2. The designated AddressBook on that chain emits owner-authorized `Trusted` and `Untrusted` events. A successful owner-authorized token call commits a `Sent` event from the designated vault.
-- For an unknown address, the ReactVM looks for a trusted address with the same configured leading and trailing nibble counts. Defaults are 4 and 4. Matching treats the address as 20 bytes, so hex letter case has no effect. At most 64 addresses can be trusted. If an addition is rejected at capacity, remove an entry and submit the addition again.
-- Wildcard `Transfer` logs are detection inputs. The ReactVM learns from successful owner-authorized vault sends to non-lookalike addresses with an amount strictly above the chain's threshold. An arbitrary token can claim a transfer from any owner in its logs, so autonomous trust requires the vault's independent authorization. A direct transfer can be followed by an explicit AddressBook entry. An owner removal also suspends learning for that address until it is explicitly trusted again.
+- For an unknown address, the Lasna detector looks for a trusted address with the same configured leading and trailing nibble counts. Defaults are 4 and 4. Matching treats the address as 20 bytes, so hex letter case has no effect. At most 64 addresses can be trusted. If an addition is rejected at capacity, remove an entry and submit the addition again.
+- Wildcard `Transfer` logs are detection inputs. The Lasna detector learns from successful owner-authorized vault sends to non-lookalike addresses with an amount strictly above the chain's threshold. An arbitrary token can claim a transfer from any owner in its logs, so autonomous trust requires the vault's independent authorization. A direct transfer can be followed by an explicit AddressBook entry. An owner removal also suspends learning for that address until it is explicitly trusted again.
 - Before sending, each vault checks active denials, then compares unknown recipients against all contacts in its trust mirror. An address with matching digits reverts with `LookalikeRecipient(recipient, matched)` even before a `deny` arrives. To send to a legitimate lookalike, explicitly trust the full address through the AddressBook and wait for the mirror. Any active denial still needs to be lifted.
-- Each admitted observation emits three `deny` callbacks, at most once per recipient until a lift, once per origin chain and transaction, and four times per origin chain and block. The first otherwise eligible observation above the block cap emits `DenialSuppressed`. Each vault authenticates the callback proxy and RVM ID. The owner can lift an active denial after the timestamp delay. `DenialLifted` for the latest denial generation makes the recipient eligible again in the ReactVM. Repeat deliveries preserve the first active denial's evidence and release timestamp. The vault retains that evidence after lifting.
-- The ReactVM also fans out versioned trust updates. Vaults preserve the newest received update for each address and expose the number of revisions received. On Lasna, the Reactive Network instance's learned-state getters `trustVersion()` and `trustedCount()` return `0`, and `isTrusted()` and `manuallyUntrusted()` return `false`. The learned state lives in the ReactVM. The CLI reads the vault mirrors.
+- Each admitted observation requests three `deny` callbacks, at most once per recipient until a lift, once per origin chain and transaction, and four times per origin chain and block. The first otherwise eligible observation above the block cap emits `DenialSuppressed`. Vaults authorize the configured callback proxy and detector address. The owner can lift an active denial after the timestamp delay. `DenialLifted` for the latest denial generation makes the recipient eligible again in the Lasna detector. Repeat deliveries preserve the first active denial's evidence and release timestamp. The vault retains that evidence after lifting.
+- The Lasna detector also fans out versioned trust updates. Vaults preserve the newest received update for each address and expose the number of revisions received. The detector's `trustVersion()`, `trustedCount()`, `isTrusted()` and `manuallyUntrusted()` getters read the live state used by `react()`. The CLI reads the vault mirrors.
 
 | Reason | Event that matched |
 | --- | --- |
@@ -44,7 +45,7 @@ flowchart LR
 
 ## Local setup
 
-Put Foundry on `PATH` and use Node.js 22.18 or newer. From the repository root, the bootstrap script installs `reactive-lib` tag `v0.1.1` with its pinned forge-std dependency. Foundry selects Solidity 0.8.28 from `foundry.toml`.
+Put Foundry on `PATH` and use Node.js 22.18 or newer. From the repository root, the bootstrap script installs `reactive-lib-omni` tag `v0.1.0` with its pinned forge-std dependency. Foundry selects Solidity 0.8.29 from `foundry.toml`.
 
 ```sh
 mkdir -p .tmp
@@ -58,61 +59,67 @@ npm run typecheck
 npm run test:tools
 ```
 
-If the compiler cache is read-only, install a Solidity 0.8.28 binary for your platform in `.tools` and pass `--use "$PWD/.tools/solc-0.8.28"` to Forge. The Linux amd64 solc-bin binary at commit `7893614a` has SHA-256 `9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25`.
+If the compiler cache is read-only, install a Solidity 0.8.29 binary for your platform in `.tools` and pass `--use "$PWD/.tools/solc-0.8.29"` to Forge. The Linux amd64 solc-bin binary for `0.8.29+commit.ab55807c` has SHA-256 `18d418a40dc04d17656b1b5c8a7b35cfbab8942b51f38d005d5b59e8aa6637e0`.
 
-The Solidity tests use a mock subscription service and callback proxies. They feed actual recorded logs into `react()`, cover the vault preflight, rate limits and delayed lifts, and run the deployment, billing and demo scripts on simulated chain IDs. The mock proxy subtracts a fixed overhead from the callback limit and calls `pay()` after successful delivery. Its fee is fixed for testing. The Node tests mock RPC responses and exercise the CLI, MCP stdio and evidence report. Local validation uses no testnet RPC or wallet.
-The static analysis findings are recorded in [docs/slither.md](docs/slither.md).
+The Solidity tests etch a mock system contract at the Omni address and use mock destination proxies. They feed recorded origin events through `react()`, verify the requested payloads, and deliver them to the vaults with the detector address injected. They also cover preflight, rate limits, delayed lifts, deployment order, funding and the demo. The mock proxy subtracts a fixed overhead from the callback limit and calls `pay()` after successful delivery. The Node tests mock RPC responses and exercise the CLI, MCP stdio and evidence report. Local validation uses simulated chain IDs and keys.
+
+The pre-migration static analysis findings are recorded in [docs/slither.md](docs/slither.md).
 
 ## Gas measurements
 
-Measured locally with Forge 1.10.0 and Solidity 0.8.28, optimizer 200 runs, using independent calls under `--isolate`. The benchmark calls use Forge's last-call gas snapshots. They include the local transaction gas accounting and exclude the cost of live Reactive routing and callback proxy execution.
+Measured locally with Forge 1.10.0 and Solidity 0.8.29, optimizer 200 runs, using independent calls under `--isolate`. The benchmark calls use Forge's last-call gas snapshots. They include local transaction accounting. The matching `react()` path includes the mock system calls and the detector’s evidence log. Live system calls and destination proxy overhead have separate costs.
 
 | Operation | Measured gas |
 | --- | ---: |
-| `react()` with 64 trusted addresses, last entry matches, three deny callbacks emitted | 291,987 |
-| `react()` with 64 trusted addresses and no match | 195,263 |
-| `deny()` adding the first active entry, positive origin amount | 255,422 |
-| `deny()` receiving an exact replay | 30,374 |
-| `syncTrust()` adding the first mirrored entry | 163,206 |
+| `react()` with 64 trusted addresses, last entry matches, three deny callbacks requested | 303,199 |
+| `react()` with 64 trusted addresses and no match | 195,404 |
+| `deny()` adding the first active entry, positive origin amount | 251,297 |
+| `deny()` receiving an exact replay | 26,255 |
+| `syncTrust()` adding the first mirrored entry | 159,131 |
 
 ```sh
-forge test --offline --isolate --color never --match-test testGas -vv
+forge test --use "$PWD/.tools/solc-0.8.29" --offline --isolate --color never --match-test testGas -vv
 ```
 
 Each callback requests a 1,000,000 gas limit. The destination receives the remaining budget after proxy overhead, and billing uses gas consumed. The benchmark checks the 900,000 gas limit for the measured `react()` paths. Live receipt gas and end-to-end latency are unverified.
 
-## Deploy and fund the testnet stack
+## Testnet deployment
 
-`config/chains.json` records the supplied network IDs, destination callback proxies, Lasna RPC and Base/Ethereum Sepolia lREACT faucets. The supplied network table lists Base Sepolia (84532), Ethereum Sepolia (11155111), Unichain Sepolia (1301) and Lasna (5318007) as eligible origins and destinations. This stack routes among the three Sepolia networks and deploys the Reactive subscription contract on Lasna. The deployment scripts check chain IDs and endpoint code. The stack uses reactive-lib's default Lasna service at `0x0000000000000000000000000000000000fffFfF`. The supplied review also records code at `0x8888888888888888888888888888888888888888`.
+`config/chains.json` records the network IDs, destination callback proxies, Lasna system contract and Base/Ethereum Sepolia lREACT faucets. This stack deploys the detector on Lasna (5318007) and one AddressBook and vault on each of Base Sepolia (84532), Ethereum Sepolia (11155111) and Unichain Sepolia (1301).
 
-1. Set the RPC URLs from `config/env.sample`. Set `OWNER_ADDRESS` to the wallet to monitor. Use a separate, dedicated `DEPLOYER_PRIVATE_KEY` with testnet native funds on all four chains. Use it for all endpoints and the Lasna deployment so the RVM IDs agree. Give the owner a small testnet balance for address-book changes and vault sends. The Base and Ethereum Sepolia faucet addresses are in `config/chains.json`. Exact fees and live faucet behavior are unverified.
-2. For the submission demo, set `PREFIX_DIGITS=2` and `SUFFIX_DIGITS=2` for this single stack. The deployment scripts use 4 and 4 when these variables are omitted. `DENIAL_DELAY_SECONDS` defaults to 86400. Optionally set `VAULT_INITIAL_FUNDING` in wei to fund each vault during deployment. Run the three endpoint deployments and record each `AddressBook` and `PoisonGuardVault` address in its chain's `*_BOOK_ADDRESS` and `*_VAULT_ADDRESS` variables.
-
-   ```sh
-   forge script script/Deploy.s.sol:DeployEndpoints --rpc-url base_sepolia --broadcast
-   forge script script/Deploy.s.sol:DeployEndpoints --rpc-url ethereum_sepolia --broadcast
-   forge script script/Deploy.s.sol:DeployEndpoints --rpc-url unichain_sepolia --broadcast
-   ```
-3. Set `BASE_LEARN_ABOVE`, `ETHEREUM_LEARN_ABOVE` and `UNICHAIN_LEARN_ABOVE` in raw ERC-20 units. Zero is allowed and learns only from positive amounts. Optionally set `REACTIVE_INITIAL_FUNDING` in wei of lREACT. Deploy the detector and save its address in `REACTIVE_ADDRESS`.
+1. Run `./script/bootstrap.sh` from the repo root and put Foundry and `jq` on `PATH`. Export the four RPC URLs and the dedicated `DEPLOYER_PRIVATE_KEY` from `config/env.sample`. Fund that signer with native testnet tokens on all four chains. Set `OWNER_ADDRESS` to the monitored wallet and `OWNER_PRIVATE_KEY` to its key. The owner sends the route setup transaction on Lasna and runs the later address-book and vault operations on the relevant destination chains.
+2. Set `BASE_LEARN_ABOVE`, `ETHEREUM_LEARN_ABOVE` and `UNICHAIN_LEARN_ABOVE` in raw token units. Setting a threshold to zero learns from positive amounts. Set `REACTIVE_INITIAL_FUNDING` in wei of lREACT and `VAULT_INITIAL_FUNDING` in wei of each destination chain's native token. Both funding amounts must be positive. The default similarity rule is 4+4 digits and the default denial delay is 86400 seconds. Set `PREFIX_DIGITS=2` and `SUFFIX_DIGITS=2` for the submission demo.
+3. Run the deployment script. For a workspace-local compiler, export `SOLC_PATH="$PWD/.tools/solc-0.8.29"` first. Lasna sends default to `LASNA_GAS_PRICE=100gwei`. Set `REACTIVE_DEPLOY_GAS_LIMIT` if Lasna gas estimation fails and you have a suitable deployment limit.
 
    ```sh
-   forge script script/Deploy.s.sol:DeployReactive --rpc-url lasna --broadcast
+   ./script/deploy-omni.sh
    ```
 
-   If the Lasna script simulation fails before broadcast, use `./script/lasna.sh deploy` for a direct `forge create --broadcast`. It uses the same route arguments, signer and initial funding. Set `REACTIVE_DEPLOY_GAS_LIMIT` if the RPC cannot estimate the deployment and you have a suitable limit. If a prior attempt broadcast a transaction, inspect its receipt before retrying. Check the deployed contract in Lasna Reactscan for all 18 subscriptions before adding contacts. The local mock verifies all 18 filters. Lasna's live per-contract limit and subscription charges remain unverified.
-4. Before generating origin events, check the Reactive lREACT balance and the three vaults' native test ETH balances. Keep the demo balances small and monitor both balances and vendor debt. Set `REACTIVE_TOPUP` and `VAULT_TOPUP` in wei as needed. The script deposits native funding and calls `coverDebt()` when its vendor reports an amount due. With no top-up it pays existing debt from the contract's balance.
+   The script checks all four chain IDs and service addresses. It deploys the three address books, deploys the detector on Lasna, deploys the vaults with the detector address, calls the owner-only `setVaults(address[3])` once, then funds the destination proxies and the Lasna system contract with `depositTo(address)`. `forge create --broadcast` handles deployment and `cast send` handles registration and deposits. `deployments/lasna-omni.json` records the addresses and mined transaction hashes as each stage finishes. On interruption, inspect the saved hashes and the last attempted operation before sending more transactions. The script protects an existing manifest from being overwritten.
+4. Export the deployed addresses for the demo and tools.
 
    ```sh
-   forge script script/Billing.s.sol:FundAndCoverDebt --rpc-url lasna --broadcast
-   forge script script/Billing.s.sol:FundAndCoverDebt --rpc-url base_sepolia --broadcast
-   forge script script/Billing.s.sol:FundAndCoverDebt --rpc-url ethereum_sepolia --broadcast
-   forge script script/Billing.s.sol:FundAndCoverDebt --rpc-url unichain_sepolia --broadcast
+   manifest=deployments/lasna-omni.json
+   export REACTIVE_ADDRESS="$(jq -r '.reactive.address' "$manifest")"
+   export BASE_BOOK_ADDRESS="$(jq -r '.destinations.baseSepolia.book' "$manifest")"
+   export BASE_VAULT_ADDRESS="$(jq -r '.destinations.baseSepolia.vault' "$manifest")"
+   export ETHEREUM_VAULT_ADDRESS="$(jq -r '.destinations.ethereumSepolia.vault' "$manifest")"
+   export UNICHAIN_VAULT_ADDRESS="$(jq -r '.destinations.unichainSepolia.vault' "$manifest")"
    ```
 
-   If the Lasna billing simulation fails before broadcast, use `./script/lasna.sh fund` for a native transfer of `REACTIVE_TOPUP` and, when debt is due, `./script/lasna.sh cover-debt`. Both send directly with `cast send`.
-5. Use the owner account to call `AddressBook.setTrusted(contact, true)` after the subscriptions exist. Use `setTrusted(contact, false)` to remove a contact. Watch for the new trust revision on all three vaults before using it. An owner can fund a vault by transferring ERC-20 to its address, call `send(token, recipient, amount)` to spend, and call `lift(recipient)` once the delay elapses.
+   Confirm the 18 filters in Lasna Reactscan and check that the Lasna system and all three callback proxies report zero `debt(address)` for their respective contracts. The constructor adds 12 transfer and address-book filters. `setVaults` adds six vault filters and enables processing. Submit contact changes after deployment and funding complete.
+5. Use the owner account to call `AddressBook.setTrusted(contact, true)` or `setTrusted(contact, false)`. Wait for the matching trust revision on all three vaults before using it. The owner can fund a vault by transferring ERC-20 tokens to its address, spend with `send(token, recipient, amount)`, and release an active denial with `lift(recipient)` after the delay.
 
-All broadcast commands are for the operator. To simulate a forge deployment or demo script against a testnet RPC first, omit `--broadcast`. `config/env.sample` lists variable names. Use the shell environment for keys and RPCs.
+For later top-ups, send lREACT to `depositTo(address)` on the Lasna system contract with the detector address as the beneficiary. Send native test ETH to the same method on each callback proxy with its vault as beneficiary. Deposits settle debt and credit the remainder to reserves. The owner's `coverDebt()` on the detector or a vault pays existing debt from that contract's native balance.
+
+```sh
+system=$(jq -r '.reactive.systemContract' config/chains.json)
+base_proxy=$(jq -r '.destinations.baseSepolia.callbackProxy' config/chains.json)
+cast send "$system" 'depositTo(address)' "$REACTIVE_ADDRESS" --value 0.1ether \
+  --rpc-url "$LASNA_RPC_URL" --gas-price "${LASNA_GAS_PRICE:-100gwei}" --private-key "$DEPLOYER_PRIVATE_KEY"
+cast send "$base_proxy" 'depositTo(address)' "$BASE_VAULT_ADDRESS" --value "$VAULT_INITIAL_FUNDING" \
+  --rpc-url "$BASE_SEPOLIA_RPC_URL" --private-key "$DEPLOYER_PRIVATE_KEY"
+```
 
 ## Demo and evidence
 
@@ -127,7 +134,7 @@ Use the 2+2 stack deployed above. The demo uses two fixed example addresses and 
    ```
 
    Before the trigger, the check should return `review` for the matched 2+2 address.
-2. Trigger the zero-value transfer. Record the token `Transfer` transaction hash. The recipient receives zero tokens. Find the three destination receipts with `Denied` events and, when available, the associated ReactVM reaction with three `Callback` events.
+2. Trigger the zero-value transfer. Record the token `Transfer` transaction hash. The recipient receives zero tokens. Find the three destination receipts with `Denied` events and, when available, the corresponding `DenialCallbacksRequested` log on Lasna.
 
    ```sh
    forge script script/Demo.s.sol:TriggerDemo --rpc-url base_sepolia --broadcast
@@ -139,7 +146,16 @@ Use the 2+2 stack deployed above. The demo uses two fixed example addresses and 
      "$DEMO_TOKEN_ADDRESS" 0x127654000000000000000000000000000000bb55 1 \
      --from "$OWNER_ADDRESS" --rpc-url "$BASE_SEPOLIA_RPC_URL"
    ```
-4. Set `ORIGIN_CHAIN_ID=84532`, `ORIGIN_TX_HASH`, and the three `*_CALLBACK_TX_HASH` variables from `config/env.sample`, then run `npm run --silent proof`. If you also have a ReactVM receipt hash, set `LASNA_REACTION_TX_HASH` and `LASNA_RPC_URL`. The report matches the configured vaults' `Denied` events by origin, recipient, matched contact, reason and log index. If the reaction receipt or matching callback events are unavailable, the report uses `evidenceSource: "destination_events"` and reports receipt gas and timestamps from the origin and three destinations. Reaction data and callback gas limits are `null` in this mode. Cross-chain timestamp deltas can reflect chain clock differences.
+4. Set `ORIGIN_CHAIN_ID=84532`, `ORIGIN_TX_HASH`, and the three `*_CALLBACK_TX_HASH` variables from `config/env.sample`, then run `npm run --silent proof`. The report matches the configured vaults' `Denied` events by origin, recipient, matched contact, reason and log index. For Lasna evidence, also set `REACTIVE_ADDRESS`, `LASNA_RPC_URL` and `LASNA_REACTION_TX_HASH`. To find that hash, set `LASNA_FROM_BLOCK` and `LASNA_TO_BLOCK` to a range around the demo and query the detector log.
+
+   ```sh
+   topic=$(cast keccak 'DenialCallbacksRequested(address,address,bytes32,uint256,uint256,uint8,uint64,address[3])')
+   cast logs --rpc-url "$LASNA_RPC_URL" --address "$REACTIVE_ADDRESS" \
+     --from-block "$LASNA_FROM_BLOCK" --to-block "$LASNA_TO_BLOCK" --json "$topic" \
+     | jq -r --arg tx "$ORIGIN_TX_HASH" '.[] | select((.topics[3] | ascii_downcase) == ($tx | ascii_downcase)) | .transactionHash'
+   ```
+
+   The proof report uses `eth_getLogs` on the reaction block and verifies the observation and all three vault addresses. It returns `evidenceSource: "lasna_and_destination_events"` on a match. When the Lasna receipt or matching log is unavailable, `evidenceSource: "destination_events"` includes receipt gas and timestamps from the origin and three destinations. Reaction data and requested callback gas limits are `null` in this mode. Cross-chain timestamp deltas can reflect chain clock differences.
 
 | Video time | Show |
 | --- | --- |
@@ -153,7 +169,7 @@ For submission, publish the repo, contract addresses, origin/reaction/destinatio
 
 ## CLI and MCP
 
-Set the three destination RPC variables and vault addresses. The tools need no signing key, trust indexer, or Lasna RPC. They pin the reads on each vault to a single block and show missing RPCs, gaps in trust revisions, and disagreements among the chain snapshots.
+Set the three destination RPC variables and vault addresses. The tools need no signing key, trust indexer, or Lasna RPC. They pin the reads on each vault to a single block and show missing RPCs, gaps in trust revisions, and disagreements among the chain snapshots. The CLI reports each vault’s authorized Lasna detector as `config.reactive`.
 
 ```sh
 npm link
@@ -193,5 +209,5 @@ Have agents call `check_recipient` with the full recipient address before produc
 - Wildcard token logs can be fabricated. Each matching log can still require a `react()` invocation paid in lREACT, including bursts from a single origin transaction. Each admitted observation can produce three callbacks, with one admission per origin transaction and at most four per origin chain and block. Competing lookalikes can exhaust that block's allowance, so a genuine observation can be suppressed. `DenialSuppressed` is emitted once per capped source block when suppression first occurs. The evidence identifies the observed log. The learning threshold is a raw token amount.
 - Trust is capped at 64. Updates for a contact from the same chain are ordered by block and log position. Conflicting address-book instructions across chains are applied in Reactive delivery order. Use one address book for conflicting updates to a given contact.
 - Contracts need balances for billing. Outstanding Reactive debt can stop reaction, and outstanding vault debt can stop delivery on that chain. The local model verifies resumption after settlement. Live retry behavior and recovery of missed trust revisions remain unverified. Matching trust counters reflect the observed revisions and can miss updates still in flight.
-- A denial survives until the owner lifts it on that vault after its release timestamp. Once the ReactVM receives a lift for the current generation, an eligible observation from a new origin transaction can block the address again. If every denial callback or current lift is missed, the ReactVM can keep suppressing further denials for that address. Callback identity is scoped to the deployer's RVM ID.
-- The local model registers 18 subscriptions. The live Lasna subscription count, per-contract limit and fees remain unverified. Verify all subscriptions in Reactscan after deployment. Standard RPC and WebSocket access to ReactVM logs also remains unverified. The evidence tools can use destination receipts independently.
+- A denial survives until the owner lifts it on that vault after its release timestamp. Once the Lasna detector receives a lift for the current generation, an eligible observation from a new origin transaction can block the address again. If every denial callback or current lift is missed, the Lasna detector can keep suppressing further denials for that address. Callback authorization binds each vault to the detector address.
+- The local model registers 18 subscriptions. The live Lasna subscription count, per-contract limit and fees remain unverified. Verify all subscriptions in Reactscan after deployment. The local proof fixture verifies the Lasna `eth_getLogs` query. Live Lasna log access remains unverified. The evidence tools can use destination receipts independently.

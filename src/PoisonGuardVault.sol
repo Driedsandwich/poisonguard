@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity 0.8.29;
 
-import {AbstractCallback} from "reactive-lib/abstract-base/AbstractCallback.sol";
+import {AbstractCallback} from "@reactive/src/base/AbstractCallback.sol";
+import {IPayable} from "@reactive/src/interfaces/IPayable.sol";
 import {AddressSet} from "./AddressSet.sol";
 
 interface IERC20Transfer {
@@ -51,7 +52,6 @@ contract PoisonGuardVault is AbstractCallback {
 
     address public immutable owner;
     address public immutable callbackProxy;
-    address public immutable reactiveDeployer;
     uint64 public immutable denialDelay;
     uint8 public immutable prefixDigits;
     uint8 public immutable suffixDigits;
@@ -68,17 +68,17 @@ contract PoisonGuardVault is AbstractCallback {
     mapping(uint64 => bool) private seenTrustUpdate;
     mapping(address => uint64) private recipientTrustVersion;
 
-    constructor(address owner_, address proxy, uint64 delay, uint8 prefix, uint8 suffix)
+    constructor(address owner_, IPayable proxy, address reactive_, uint64 delay, uint8 prefix, uint8 suffix)
         payable
-        AbstractCallback(proxy)
+        AbstractCallback(proxy, reactive_)
     {
         if (
-            owner_ == address(0) || proxy == address(0) || delay == 0 || prefix == 0 || suffix == 0
+            owner_ == address(0) || address(proxy) == address(0) || reactive_ == address(0) || delay == 0
+                || delay > type(uint64).max - block.timestamp || prefix == 0 || suffix == 0
                 || uint256(prefix) + suffix >= 40
         ) revert InvalidConfiguration();
         owner = owner_;
-        callbackProxy = proxy;
-        reactiveDeployer = msg.sender;
+        callbackProxy = address(proxy);
         denialDelay = delay;
         prefixDigits = prefix;
         suffixDigits = suffix;
@@ -88,6 +88,10 @@ contract PoisonGuardVault is AbstractCallback {
     modifier onlyOwner() {
         if (msg.sender != owner) revert OwnerOnly();
         _;
+    }
+
+    function coverDebt() external onlyOwner {
+        _coverDebt();
     }
 
     function send(address token, address to, uint256 amount) external onlyOwner {
@@ -109,13 +113,13 @@ contract PoisonGuardVault is AbstractCallback {
     }
 
     function deny(
-        address rvmId,
+        address reactive_,
         address recipient,
         address matched,
         uint8 reason,
         Observation calldata origin,
         uint64 generation
-    ) external authorizedSenderOnly rvmIdOnly(rvmId) {
+    ) external onlyServiceProvider onlyCallbackSender(reactive_) {
         if (generation <= latestDenialGeneration[recipient]) return;
         bytes32 alert = keccak256(abi.encode(origin.chainId, origin.txHash, origin.logIndex));
         if (processedAlerts[alert]) return;
@@ -142,10 +146,10 @@ contract PoisonGuardVault is AbstractCallback {
         emit DenialLifted(recipient, latestDenialGeneration[recipient]);
     }
 
-    function syncTrust(address rvmId, address recipient, bool trusted, uint64 version)
+    function syncTrust(address reactive_, address recipient, bool trusted, uint64 version)
         external
-        authorizedSenderOnly
-        rvmIdOnly(rvmId)
+        onlyServiceProvider
+        onlyCallbackSender(reactive_)
     {
         if (version == 0 || seenTrustUpdate[version]) return;
         seenTrustUpdate[version] = true;

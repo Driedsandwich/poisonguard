@@ -1,13 +1,7 @@
-import { decodeFunctionData, parseEventLogs, parseAbi } from 'viem';
-
 import chains from '../config/chains.json' with { type: 'json' };
 import {
-  addressOf, deniedEvents, endpoints, env, hashOf, InputError, json, publicError, rpcClient, vaultAbi,
+  addressOf, denialRequestsEvent, deniedEvents, endpoints, env, hashOf, InputError, json, publicError, rpcClient,
 } from '../tools/guard.ts';
-
-const callbackAbi = parseAbi([
-  'event Callback(uint256 indexed chainId, address indexed target, uint64 indexed gasLimit, bytes payload)',
-]);
 
 async function transaction(rpcEnv: string, chainId: number, hashEnv: string) {
   const client = await rpcClient(rpcEnv, chainId);
@@ -21,50 +15,48 @@ async function transaction(rpcEnv: string, chainId: number, hashEnv: string) {
     blockNumber: receipt.blockNumber,
     timestamp: block.timestamp,
   };
-  return { receipt, summary };
+  return { client, receipt, summary };
 }
 
 type DeniedArgs = ReturnType<typeof deniedEvents>[number]['args'];
-type Reaction = Awaited<ReturnType<typeof transaction>>;
+type DenialMatch = Pick<DeniedArgs, 'recipient' | 'matched' | 'reason' | 'originLogIndex'>;
 
-function sameDenial(a: DeniedArgs, b: DeniedArgs) {
+function sameDenial(a: DenialMatch, b: DenialMatch) {
   return a.recipient.toLowerCase() === b.recipient.toLowerCase()
     && a.matched.toLowerCase() === b.matched.toLowerCase()
     && a.reason === b.reason && a.originLogIndex === b.originLogIndex;
 }
 
-function callbackGasLimits(reaction: Reaction, destinations: { chainId: number; vault: string }[], denial: DeniedArgs) {
-  const callbacks = parseEventLogs({ abi: callbackAbi, logs: reaction.receipt.logs, eventName: 'Callback' });
-  return destinations.map(({ chainId, vault }) => {
-    const matches = callbacks.filter(({ args }) => args.chainId === BigInt(chainId)
-      && args.target.toLowerCase() === vault.toLowerCase());
-    for (const { args } of matches) {
-      try {
-        const decoded = decodeFunctionData({ abi: vaultAbi, data: args.payload });
-        if (decoded.functionName !== 'deny') continue;
-        const [, recipient, matched, reason, origin] = decoded.args;
-        if (origin.txHash.toLowerCase() === denial.originTxHash.toLowerCase()
-          && origin.chainId === denial.originChainId
-          && sameDenial({ ...denial, recipient, matched, reason, originLogIndex: origin.logIndex }, denial)) {
-          return args.gasLimit;
-        }
-      } catch {
-        continue;
-      }
-    }
-    return null;
-  });
-}
-
-async function readReaction() {
-  if (!process.env.LASNA_REACTION_TX_HASH || !process.env.LASNA_RPC_URL) {
-    return { reaction: null, status: 'not_configured' };
+async function readReaction(destinations: { vault: string }[], denial: DeniedArgs) {
+  if (!process.env.LASNA_REACTION_TX_HASH || !process.env.LASNA_RPC_URL || !process.env.REACTIVE_ADDRESS) {
+    return { summary: null, gasLimit: null, status: 'not_configured' };
   }
+  let reaction: Awaited<ReturnType<typeof transaction>>;
   try {
-    const reaction = await transaction('LASNA_RPC_URL', chains.reactive.chainId, 'LASNA_REACTION_TX_HASH');
-    return { reaction, status: 'receipt_read' };
+    reaction = await transaction('LASNA_RPC_URL', chains.reactive.chainId, 'LASNA_REACTION_TX_HASH');
   } catch {
-    return { reaction: null, status: 'receipt_unavailable' };
+    return { summary: null, gasLimit: null, status: 'receipt_unavailable' };
+  }
+
+  try {
+    const address = addressOf(env('REACTIVE_ADDRESS'));
+    const requests = await reaction.client.getLogs({
+      address,
+      event: denialRequestsEvent,
+      args: { originTxHash: denial.originTxHash },
+      blockHash: reaction.receipt.blockHash,
+      strict: true,
+    });
+    const request = requests.find(({ address: emitter, transactionHash, args }) =>
+      emitter.toLowerCase() === address.toLowerCase()
+      && transactionHash === reaction.summary.hash
+      && args.originTxHash.toLowerCase() === denial.originTxHash.toLowerCase()
+      && args.originChainId === denial.originChainId && sameDenial(args, denial)
+      && destinations.every(({ vault }, i) => args.vaults[i].toLowerCase() === vault.toLowerCase()));
+    if (request) return { summary: reaction.summary, gasLimit: request.args.gasLimit, status: 'receipt_read' };
+    return { summary: null, gasLimit: null, status: 'request_mismatch' };
+  } catch {
+    return { summary: null, gasLimit: null, status: 'logs_unavailable' };
   }
 }
 
@@ -73,9 +65,8 @@ async function proof() {
   const originEndpoint = endpoints.find((endpoint) => endpoint.chainId === originId);
   if (!originEndpoint) throw new InputError('ORIGIN_CHAIN_ID must be one of the three configured testnets.');
 
-  const [origin, reactionRead, ...delivered] = await Promise.all([
+  const [origin, ...delivered] = await Promise.all([
     transaction(originEndpoint.rpcEnv, originId, 'ORIGIN_TX_HASH'),
-    readReaction(),
     ...endpoints.map((endpoint) => transaction(endpoint.rpcEnv, endpoint.chainId, endpoint.callbackEnv)),
   ]);
   const originHash = origin.summary.hash.toLowerCase();
@@ -96,14 +87,12 @@ async function proof() {
   if (common.length !== 1) throw new InputError('Destination Denied events do not identify one common observation.');
   const denial = common[0];
 
-  const limits = reactionRead.reaction ? callbackGasLimits(reactionRead.reaction, destinations, denial) : [];
-  const reaction = limits.length === endpoints.length && limits.every((limit) => limit !== null)
-    ? reactionRead.reaction : null;
-  const callbacks = destinations.map(({ denials, ...delivery }, i) => {
+  const reaction = await readReaction(destinations, denial);
+  const callbacks = destinations.map(({ denials, ...delivery }) => {
     const match = denials.find((event) => sameDenial(event, denial))!;
     return {
       ...delivery,
-      callbackGasLimit: reaction ? limits[i] : null,
+      callbackGasLimit: reaction.gasLimit,
       originToDeliverySeconds: delivery.timestamp - origin.summary.timestamp,
       recipient: match.recipient,
       matched: match.matched,
@@ -115,9 +104,9 @@ async function proof() {
 
   return {
     origin: origin.summary,
-    evidenceSource: reaction ? 'reactvm_and_destination_events' : 'destination_events',
-    reactionStatus: reactionRead.reaction && !reaction ? 'callback_mismatch' : reactionRead.status,
-    reaction: reaction?.summary ?? null,
+    evidenceSource: reaction.summary ? 'lasna_and_destination_events' : 'destination_events',
+    reactionStatus: reaction.status,
+    reaction: reaction.summary,
     callbacks,
   };
 }

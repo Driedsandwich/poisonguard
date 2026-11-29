@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity 0.8.29;
 
 library AddressSet {
     uint256 internal constant MAX_TRUSTED = 64;

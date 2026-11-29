@@ -46,6 +46,9 @@ test('CLI reads all vaults, preserves provenance and signals denied via exit sta
   const response = JSON.parse(result.stdout);
   assert.equal(response.decision, 'denied');
   assert.equal(response.observations.length, 3);
+  assert.equal(response.trustMirrorsAgree, true);
+  assert.ok(response.observations.every(({ config }: { config: { reactive: string } }) =>
+    config.reactive.toLowerCase() === proofEnvironment.REACTIVE_ADDRESS));
   assert.equal(response.observations[0].evidence.origin.txHash, hash);
   assert.equal(response.observations[0].closest[0].prefix, 2);
 });
@@ -107,7 +110,7 @@ test('proof report correlates all three delivered denials with the observed sour
   assert.equal(result.status, 0, result.stderr);
   const response = JSON.parse(result.stdout);
   assert.equal(response.origin.hash, hash);
-  assert.equal(response.evidenceSource, 'reactvm_and_destination_events');
+  assert.equal(response.evidenceSource, 'lasna_and_destination_events');
   assert.deepEqual(response.callbacks.map((entry: { chainId: number }) => entry.chainId), [84532, 11155111, 1301]);
   assert.ok(response.callbacks.every((entry: { originLogIndex: string }) => entry.originLogIndex === '3'));
   assert.ok(response.callbacks.every((entry: { callbackGasLimit: string }) => entry.callbackGasLimit === '1000000'));
@@ -116,7 +119,9 @@ test('proof report correlates all three delivered denials with the observed sour
 test('proof report falls back to the three matching Denied events when the reaction cannot be read', () => {
   for (const [overrides, status] of [
     [{ FIXTURE_REACTION: 'unavailable' }, 'receipt_unavailable'],
-    [{ FIXTURE_REACTION: 'empty' }, 'callback_mismatch'],
+    [{ FIXTURE_REACTION: 'empty' }, 'request_mismatch'],
+    [{ FIXTURE_REACTION: 'wrong_vault' }, 'request_mismatch'],
+    [{ FIXTURE_REACTION: 'logs_unavailable' }, 'logs_unavailable'],
     [{ LASNA_REACTION_TX_HASH: '' }, 'not_configured'],
   ] as const) {
     const result = spawnSync(process.execPath, [

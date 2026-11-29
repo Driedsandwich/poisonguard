@@ -2,15 +2,13 @@ import {
   decodeFunctionData,
   encodeAbiParameters,
   encodeEventTopics,
-  encodeFunctionData,
   encodeFunctionResult,
-  parseAbi,
   zeroAddress,
   type Address,
   type Hex,
 } from 'viem';
 
-import { endpoints, vaultAbi } from '../../tools/guard.ts';
+import { denialRequestsEvent, endpoints, vaultAbi } from '../../tools/guard.ts';
 import config from '../../config/chains.json' with { type: 'json' };
 
 export const known = '0x123456000000000000000000000000000000aa55' as const;
@@ -18,16 +16,14 @@ export const similar = '0x127654000000000000000000000000000000bb55' as const;
 export const unrelated = '0x9999990000000000000000000000000000000099' as const;
 export const hash = `0x${'ab'.repeat(32)}` as Hex;
 const owner = '0x0000000000000000000000000000000000000022' as const;
-const deployer = '0x0000000000000000000000000000000000000033' as const;
+const reactive = '0x0000000000000000000000000000000000000033' as const;
 const vault = '0x0000000000000000000000000000000000000066' as const;
 const reaction = `0x${'cd'.repeat(32)}` as Hex;
 const callbackHashes = ['12', '34', '56'].map((byte) => `0x${byte.repeat(32)}` as Hex);
 const blockHash = `0x${'ef'.repeat(32)}` as Hex;
-const callbackAbi = parseAbi([
-  'event Callback(uint256 indexed chainId, address indexed target, uint64 indexed gasLimit, bytes payload)',
-]);
 
-type RpcRequest = { id: number; method: string; params?: [{ data: Hex } | Hex, string] };
+type RpcFilter = { data?: Hex; address?: Address; blockHash?: Hex; topics?: (Hex | null)[] };
+type RpcRequest = { id: number; method: string; params?: [RpcFilter | Hex, string?] };
 
 export const rpcEnvironment = Object.fromEntries(endpoints.flatMap((endpoint) => [
   [endpoint.rpcEnv, `https://fixture.invalid/${endpoint.chainId}`],
@@ -39,6 +35,7 @@ export const proofEnvironment = {
   ORIGIN_CHAIN_ID: '84532',
   ORIGIN_TX_HASH: hash,
   LASNA_REACTION_TX_HASH: reaction,
+  REACTIVE_ADDRESS: reactive,
   BASE_CALLBACK_TX_HASH: callbackHashes[0],
   ETHEREUM_CALLBACK_TX_HASH: callbackHashes[1],
   UNICHAIN_CALLBACK_TX_HASH: callbackHashes[2],
@@ -48,25 +45,8 @@ function receipt(transactionHash: Hex, chainId: number) {
   const summary = { transactionHash, blockHash, blockNumber: '0x42', gasUsed: '0x100', status: '0x1' };
   if (transactionHash === hash && chainId === 84532) return { ...summary, logs: [] };
 
-  const observation = { txHash: hash, logIndex: 3n, amount: 1n, token: owner, chainId: 84532n };
   if (transactionHash === reaction && chainId === config.reactive.chainId) {
-    if (process.env.FIXTURE_REACTION === 'unavailable') return null;
-    if (process.env.FIXTURE_REACTION === 'empty') return { ...summary, logs: [] };
-    const payload = encodeFunctionData({
-      abi: vaultAbi, functionName: 'deny', args: [zeroAddress, similar, known, 2, observation, 1n],
-    });
-    return {
-      ...summary,
-      logs: endpoints.map((endpoint) => ({
-        address: deployer,
-        topics: encodeEventTopics({
-          abi: callbackAbi,
-          eventName: 'Callback',
-          args: { chainId: BigInt(endpoint.chainId), target: vault, gasLimit: 1_000_000n },
-        }),
-        data: encodeAbiParameters([{ type: 'bytes' }], [payload]),
-      })),
-    };
+    return process.env.FIXTURE_REACTION === 'unavailable' ? null : { ...summary, logs: [] };
   }
 
   const index = endpoints.findIndex((endpoint) => endpoint.chainId === chainId);
@@ -81,6 +61,36 @@ function receipt(transactionHash: Hex, chainId: number) {
   return { ...summary, logs: [{ address: vault, topics, data }] };
 }
 
+function reactionLogs(filter: RpcFilter) {
+  const topics = encodeEventTopics({
+    abi: [denialRequestsEvent], eventName: 'DenialCallbacksRequested', args: { originTxHash: hash },
+  });
+  if (filter.address?.toLowerCase() !== reactive || filter.blockHash !== blockHash
+    || JSON.stringify(filter.topics) !== JSON.stringify(topics)) {
+    throw new Error('Expected a block and source filtered Lasna log request');
+  }
+  if (process.env.FIXTURE_REACTION === 'logs_unavailable') throw new Error('Lasna log RPC unavailable');
+  if (process.env.FIXTURE_REACTION === 'empty') return [];
+  const data = encodeAbiParameters(
+    [{ type: 'uint256' }, { type: 'uint256' }, { type: 'uint8' }, { type: 'uint64' }, { type: 'address[3]' }],
+    [84532n, 3n, 2, 1_000_000n, [vault, vault, process.env.FIXTURE_REACTION === 'wrong_vault' ? owner : vault]],
+  );
+  return [{
+    address: reactive,
+    blockHash,
+    blockNumber: '0x42',
+    transactionHash: reaction,
+    transactionIndex: '0x0',
+    logIndex: '0x0',
+    removed: false,
+    topics: encodeEventTopics({
+      abi: [denialRequestsEvent], eventName: 'DenialCallbacksRequested',
+      args: { recipient: similar, matched: known, originTxHash: hash },
+    }),
+    data,
+  }];
+}
+
 function handle(request: RpcRequest, chainId: number) {
   if (request.method === 'eth_chainId') return `0x${chainId.toString(16)}`;
   if (request.method === 'eth_blockNumber') return '0x42';
@@ -91,7 +101,10 @@ function handle(request: RpcRequest, chainId: number) {
   if (request.method === 'eth_getBlockByHash' && params?.[0] === blockHash) {
     return { timestamp: '0x6553f100', number: '0x42', hash: blockHash, transactions: [] };
   }
-  if (request.method !== 'eth_call' || params?.[1] !== '0x42' || typeof params[0] === 'string') {
+  if (request.method === 'eth_getLogs' && chainId === config.reactive.chainId && typeof params?.[0] === 'object') {
+    return reactionLogs(params[0]);
+  }
+  if (request.method !== 'eth_call' || params?.[1] !== '0x42' || typeof params[0] === 'string' || !params[0].data) {
     throw new Error('Unexpected unpinned fixture RPC call');
   }
 
@@ -101,7 +114,7 @@ function handle(request: RpcRequest, chainId: number) {
   const encode = (result: unknown) => encodeFunctionResult({ abi: vaultAbi, functionName, result } as never);
   switch (functionName) {
     case 'owner': return encode(owner);
-    case 'reactiveDeployer': return encode(deployer);
+    case '_CALLBACK_SENDER': return encode(reactive);
     case 'callbackProxy': return encode(endpoint.callbackProxy as Address);
     case 'prefixDigits':
     case 'suffixDigits': return encode(2);

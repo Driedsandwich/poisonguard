@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.28;
+pragma solidity 0.8.29;
 
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
+import {IPayable} from "@reactive/src/interfaces/IPayable.sol";
 import {POISON_GUARD_CALLBACK_GAS} from "../src/PoisonGuardReactive.sol";
 import {PoisonGuardVault} from "../src/PoisonGuardVault.sol";
 import {FixtureToken, MockProxy} from "./support/Transport.sol";
@@ -19,7 +20,7 @@ contract VaultHandler {
 
     constructor() {
         proxy = new MockProxy();
-        vault = new PoisonGuardVault(address(this), address(proxy), 1 days, 4, 4);
+        vault = new PoisonGuardVault(address(this), IPayable(payable(address(proxy))), address(this), 1 days, 4, 4);
         VM.deal(address(vault), 1 ether);
         token = new FixtureToken();
     }

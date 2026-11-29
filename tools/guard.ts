@@ -23,7 +23,7 @@ export const vaultAbi = parseAbi([
   'struct Observation { bytes32 txHash; uint256 logIndex; uint256 amount; address token; uint64 chainId; }',
   'struct Denial { Observation origin; address matched; uint64 liftAfter; uint8 reason; }',
   'function owner() view returns (address)',
-  'function reactiveDeployer() view returns (address)',
+  'function _CALLBACK_SENDER() view returns (address)',
   'function callbackProxy() view returns (address)',
   'function prefixDigits() view returns (uint8)',
   'function suffixDigits() view returns (uint8)',
@@ -32,8 +32,11 @@ export const vaultAbi = parseAbi([
   'function trustedPage(uint256 start, uint256 limit) view returns (address[])',
   'function deniedPage(uint256 start, uint256 limit) view returns (address[])',
   'function denial(address recipient) view returns (bool active, Denial detail)',
-  'function deny(address rvmId, address recipient, address matched, uint8 reason, Observation origin, uint64 generation)',
   'event Denied(address indexed recipient, address indexed matched, bytes32 indexed originTxHash, uint64 originChainId, uint256 originLogIndex, uint8 reason, uint64 liftAfter)',
+]);
+
+export const [denialRequestsEvent] = parseAbi([
+  'event DenialCallbacksRequested(address indexed recipient, address indexed matched, bytes32 indexed originTxHash, uint256 originChainId, uint256 originLogIndex, uint8 reason, uint64 gasLimit, address[3] vaults)',
 ]);
 
 const reasons: Record<number, string> = {
@@ -118,14 +121,14 @@ async function vaultAt(endpoint: Endpoint) {
 type VaultSnapshot = Awaited<ReturnType<typeof vaultAt>>;
 
 async function metadata({ client, contract }: VaultSnapshot) {
-  const [owner, deployer, proxy, prefix, suffix] = await Promise.all([
+  const [owner, reactive, proxy, prefix, suffix] = await Promise.all([
     client.readContract({ ...contract, functionName: 'owner' }),
-    client.readContract({ ...contract, functionName: 'reactiveDeployer' }),
+    client.readContract({ ...contract, functionName: '_CALLBACK_SENDER' }),
     client.readContract({ ...contract, functionName: 'callbackProxy' }),
     client.readContract({ ...contract, functionName: 'prefixDigits' }),
     client.readContract({ ...contract, functionName: 'suffixDigits' }),
   ]);
-  return { owner, deployer, proxy, prefix, suffix };
+  return { owner, reactive, proxy, prefix, suffix };
 }
 
 async function detailFor({ client, contract }: VaultSnapshot, recipient: Address) {
@@ -203,7 +206,7 @@ export async function checkRecipient(input: string) {
       && entry.mirrorCompleteThroughVersion
       && entry.version === reference.version
       && entry.config.owner === reference.config.owner
-      && entry.config.deployer === reference.config.deployer
+      && entry.config.reactive === reference.config.reactive
       && entry.config.prefix === reference.config.prefix
       && entry.config.suffix === reference.config.suffix;
   });
