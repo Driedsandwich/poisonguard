@@ -2,6 +2,8 @@
 pragma solidity 0.8.28;
 
 library AddressSet {
+    uint256 internal constant MAX_TRUSTED = 64;
+
     struct Set {
         address[] entries;
         mapping(address => uint256) indexPlusOne;
@@ -9,6 +11,24 @@ library AddressSet {
 
     function contains(Set storage set, address account) internal view returns (bool) {
         return set.indexPlusOne[account] != 0;
+    }
+
+    function similarityMask(uint8 prefix, uint8 suffix) internal pure returns (uint160) {
+        uint256 leading = uint256(type(uint160).max) << (160 - 4 * uint256(prefix));
+        uint256 trailing = (uint256(1) << (4 * uint256(suffix))) - 1;
+        // Keep only the address-width portion of the shifted leading mask.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return uint160(leading | trailing);
+    }
+
+    function findSimilar(Set storage set, address recipient, uint160 mask) internal view returns (address) {
+        uint160 masked = uint160(recipient) & mask;
+        uint256 size = set.entries.length;
+        for (uint256 i; i < size; ++i) {
+            address candidate = set.entries[i];
+            if (uint160(candidate) & mask == masked) return candidate;
+        }
+        return address(0);
     }
 
     function add(Set storage set, address account) internal {
@@ -37,7 +57,7 @@ library AddressSet {
 
         uint256 size = length - start;
         if (limit < size) size = limit;
-        if (size > 64) size = 64;
+        if (size > MAX_TRUSTED) size = MAX_TRUSTED;
 
         result = new address[](size);
         for (uint256 i; i < size; ++i) {

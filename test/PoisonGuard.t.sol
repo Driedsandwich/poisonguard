@@ -27,6 +27,8 @@ contract PoisonGuardTest is Test {
     bytes32 private constant TRUSTED = keccak256("Trusted(address)");
     bytes32 private constant UNTRUSTED = keccak256("Untrusted(address)");
     bytes32 private constant SENT = keccak256("Sent(address,address,uint256)");
+    bytes32 private constant DENIAL_LIFTED = keccak256("DenialLifted(address,uint64)");
+    bytes32 private constant DENIAL_SUPPRESSED = keccak256("DenialSuppressed(uint256,uint256,bytes32)");
     bytes32 private constant CALLBACK = keccak256("Callback(uint256,address,uint64,bytes)");
 
     uint64[3] private chains = [uint64(84532), uint64(11155111), uint64(1301)];
@@ -47,6 +49,7 @@ contract PoisonGuardTest is Test {
             proxies[i] = new MockProxy();
             vm.prank(DEPLOYER);
             vaults[i] = new PoisonGuardVault(OWNER, address(proxies[i]), DELAY, 4, 4);
+            vm.deal(address(vaults[i]), 1 ether);
             routes[i] = PoisonGuardReactive.Route(chains[i], address(books[i]), address(vaults[i]), THRESHOLD);
         }
         reactiveVm = new PoisonGuardReactive(OWNER, 4, 4, routes);
@@ -57,15 +60,16 @@ contract PoisonGuardTest is Test {
         token.mint(address(vaults[0]), 100);
     }
 
-    function testLasnaRegistersFifteenExactAndWildcardFiltersOnlyOnLasna() public view {
+    function testLasnaRegistersEighteenExactAndWildcardFiltersOnlyOnLasna() public view {
         assertEq(billing.subscriptionCount(address(reactiveVm)), 0);
-        assertEq(billing.subscriptionCount(address(reactive)), 15);
+        assertEq(billing.subscriptionCount(address(reactive)), 18);
         for (uint256 i; i < chains.length; ++i) {
-            _assertFilter(i * 5, chains[i], address(0), TRANSFER, uint160(OWNER), IGNORE);
-            _assertFilter(i * 5 + 1, chains[i], address(0), TRANSFER, IGNORE, uint160(OWNER));
-            _assertFilter(i * 5 + 2, chains[i], address(books[i]), TRUSTED, IGNORE, IGNORE);
-            _assertFilter(i * 5 + 3, chains[i], address(books[i]), UNTRUSTED, IGNORE, IGNORE);
-            _assertFilter(i * 5 + 4, chains[i], address(vaults[i]), SENT, IGNORE, IGNORE);
+            _assertFilter(i * 6, chains[i], address(0), TRANSFER, uint160(OWNER), IGNORE);
+            _assertFilter(i * 6 + 1, chains[i], address(0), TRANSFER, IGNORE, uint160(OWNER));
+            _assertFilter(i * 6 + 2, chains[i], address(books[i]), TRUSTED, IGNORE, IGNORE);
+            _assertFilter(i * 6 + 3, chains[i], address(books[i]), UNTRUSTED, IGNORE, IGNORE);
+            _assertFilter(i * 6 + 4, chains[i], address(vaults[i]), SENT, IGNORE, IGNORE);
+            _assertFilter(i * 6 + 5, chains[i], address(vaults[i]), DENIAL_LIFTED, IGNORE, IGNORE);
         }
     }
 
@@ -81,6 +85,8 @@ contract PoisonGuardTest is Test {
         _seedKnown();
         assertTrue(reactiveVm.isTrusted(KNOWN));
         assertFalse(reactive.isTrusted(KNOWN));
+        assertEq(reactive.trustVersion(), 0);
+        assertEq(reactive.trustedCount(), 0);
         for (uint256 i; i < vaults.length; ++i) {
             assertEq(vaults[i].trustedPage(0, 1)[0], KNOWN);
             assertEq(vaults[i].latestTrustVersion(), 1);
@@ -95,6 +101,7 @@ contract PoisonGuardTest is Test {
         _deliverAll(_react(update), PoisonGuardVault.syncTrust.selector);
         assertFalse(reactiveVm.isTrusted(KNOWN));
         assertTrue(reactiveVm.manuallyUntrusted(KNOWN));
+        assertFalse(reactive.manuallyUntrusted(KNOWN));
         assertEq(vaults[2].trustedPage(0, 64).length, 0);
     }
 
@@ -134,6 +141,13 @@ contract PoisonGuardTest is Test {
         vm.recordLogs();
         twoDigits.react(_transfer(0, UNKNOWN_TOKEN, HEAD_SHORT, OWNER, 1));
         assertEq(vm.getRecordedLogs().length, 4);
+
+        address secondLeadingDigitDiffers = address(bytes20(hex"accd222200000000000000000000000000005678"));
+        address secondTrailingDigitDiffers = address(bytes20(hex"abcd222200000000000000000000000000005668"));
+        vm.recordLogs();
+        twoDigits.react(_transfer(0, UNKNOWN_TOKEN, secondLeadingDigitDiffers, OWNER, 1));
+        twoDigits.react(_transfer(0, UNKNOWN_TOKEN, secondTrailingDigitDiffers, OWNER, 1));
+        assertEq(vm.getRecordedLogs().length, 0);
     }
 
     function testZeroTransferFromFansOutAndStopsOneUnitInAllThreeVaults() public {
@@ -268,13 +282,99 @@ contract PoisonGuardTest is Test {
         assertEq(_react(_transfer(2, UNKNOWN_TOKEN, OWNER, NEW, 0)).length, 0);
     }
 
-    function testAlreadyObservedOriginDoesNotFanOutAgain() public {
+    function testOnlyOneDenialPerOriginTransactionAndRecipientAcrossChains() public {
         _seedKnown();
         IReactive.LogRecord memory log = _transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0);
         assertEq(_react(log).length, 4);
         assertEq(_react(log).length, 0);
         log.chain_id = chains[1];
+        assertEq(_react(log).length, 0);
+        log.chain_id = chains[0];
+        ++log.log_index;
+        log.topic_2 = uint160(_lookalike(1));
+        assertEq(_react(log).length, 0);
+        log.chain_id = chains[1];
         assertEq(_react(log).length, 4);
+        assertEq(_react(_transfer(2, UNKNOWN_TOKEN, SIMILAR, OWNER, 1)).length, 0);
+    }
+
+    function testDenialCapAppliesPerOriginChainAndBlock() public {
+        _seedKnown();
+        uint256 cap = reactiveVm.MAX_DENIALS_PER_ORIGIN_BLOCK();
+        for (uint256 i; i < cap; ++i) {
+            assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, _lookalike(i), 0)).length, 4);
+        }
+        IReactive.LogRecord memory overflow = _transfer(0, UNKNOWN_TOKEN, OWNER, _lookalike(cap), 0);
+        Vm.Log[] memory logs = _react(overflow);
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], DENIAL_SUPPRESSED);
+        assertEq(uint256(logs[0].topics[1]), chains[0]);
+        assertEq(uint256(logs[0].topics[2]), overflow.block_number);
+        assertEq(uint256(logs[0].topics[3]), overflow.tx_hash);
+        assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, _lookalike(cap + 1), 0)).length, 0);
+
+        ++overflow.block_number;
+        overflow.tx_hash += 1000;
+        assertEq(_react(overflow).length, 4);
+        assertEq(_react(_transfer(1, UNKNOWN_TOKEN, OWNER, _lookalike(cap + 1), 0)).length, 4);
+        assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, _lookalike(cap + 2), 0)).length, 0);
+    }
+
+    function testOnlyCurrentLiftFromConfiguredVaultRearmsAndPreservesActiveEvidence() public {
+        _seedKnown();
+        IReactive.LogRecord memory first = _transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0);
+        _deliverAll(_react(first), PoisonGuardVault.deny.selector);
+        uint64 firstLiftAfter = _denial(2, SIMILAR).liftAfter;
+        vm.warp(firstLiftAfter);
+        IReactive.LogRecord memory lift = _liftLog(0, SIMILAR);
+        IReactive.LogRecord memory lateLift = _liftLog(1, SIMILAR);
+
+        lift._contract = address(vaults[1]);
+        assertEq(_react(lift).length, 0);
+        assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0)).length, 0);
+        lift._contract = address(vaults[0]);
+        assertEq(_react(lift).length, 0);
+        assertEq(_react(first).length, 0);
+
+        IReactive.LogRecord memory second = _transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0);
+        _deliverAll(_react(second), PoisonGuardVault.deny.selector);
+        assertEq(_denial(0, SIMILAR).origin.txHash, bytes32(second.tx_hash));
+        assertEq(_denial(2, SIMILAR).origin.txHash, bytes32(first.tx_hash));
+        assertEq(_denial(2, SIMILAR).liftAfter, firstLiftAfter);
+        assertEq(_react(lateLift).length, 0);
+        assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0)).length, 0);
+        assertEq(_react(_liftLog(2, SIMILAR)).length, 0);
+        _deliverAll(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0)), PoisonGuardVault.deny.selector);
+        assertEq(_denial(2, SIMILAR).liftAfter, firstLiftAfter + DELAY);
+    }
+
+    function testVaultBlocksUntrustedLookalikeBeforeCallbackAndAllowsExplicitTrust() public {
+        _seedKnown();
+        vm.expectRevert(abi.encodeWithSelector(PoisonGuardVault.LookalikeRecipient.selector, SIMILAR, KNOWN));
+        vm.prank(OWNER);
+        vaults[0].send(address(token), SIMILAR, 1);
+        assertEq(token.balanceOf(SIMILAR), 0);
+        assertEq(token.balanceOf(address(vaults[0])), 100);
+
+        _deliverAll(_react(_bookLog(0, SIMILAR, true)), PoisonGuardVault.syncTrust.selector);
+        vm.prank(OWNER);
+        vaults[0].send(address(token), SIMILAR, 1);
+        assertEq(token.balanceOf(SIMILAR), 1);
+    }
+
+    function testOverCapacityMirrorBlocksUnknownRecipientUntilItCanBeChecked() public {
+        vm.startPrank(address(proxies[0]));
+        for (uint64 i = 1; i <= 65; ++i) vaults[0].syncTrust(DEPLOYER, address(uint160(i)), true, i);
+        vm.stopPrank();
+        vm.expectRevert(PoisonGuardVault.TrustMirrorOverCapacity.selector);
+        vm.prank(OWNER);
+        vaults[0].send(address(token), NEW, 1);
+        // A delayed removal can restore the mirror to its normal size.
+        vm.prank(address(proxies[0]));
+        vaults[0].syncTrust(DEPLOYER, address(1), false, 66);
+        vm.prank(OWNER);
+        vaults[0].send(address(token), NEW, 1);
+        assertEq(token.balanceOf(NEW), 1);
     }
 
     function testDenyAndTrustRejectUnapprovedProxyAndWrongRvm() public {
@@ -282,10 +382,10 @@ contract PoisonGuardTest is Test {
 
         vm.expectRevert(bytes("Authorized sender only"));
         vm.prank(OWNER);
-        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, origin);
+        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, origin, 1);
         vm.expectRevert(bytes("Authorized RVM ID only"));
         vm.prank(address(proxies[0]));
-        vaults[0].deny(OWNER, SIMILAR, KNOWN, 1, origin);
+        vaults[0].deny(OWNER, SIMILAR, KNOWN, 1, origin, 1);
         vm.expectRevert(bytes("Authorized sender only"));
         vaults[0].syncTrust(DEPLOYER, SIMILAR, true, 1);
         vm.expectRevert(bytes("Authorized RVM ID only"));
@@ -367,17 +467,46 @@ contract PoisonGuardTest is Test {
         Vm.Log[] memory logs = _react(log);
         (uint64 budget, bytes memory payload) = _callback(logs[1], 0, PoisonGuardVault.deny.selector);
 
+        uint256 priorRepaid = proxies[0].repaid(address(vaults[0]));
         proxies[0].setDebt(address(vaults[0]), 2);
         vm.expectRevert(abi.encodeWithSelector(MockBilling.OutstandingDebt.selector, address(vaults[0])));
         proxies[0].deliver(address(vaults[0]), budget, payload, DEPLOYER);
         assertEq(vaults[0].deniedPage(0, 64).length, 0);
 
-        vm.deal(address(vaults[0]), 2);
+        vm.deal(address(vaults[0]), 2 + proxies[0].CALLBACK_FEE());
         vaults[0].coverDebt();
         assertEq(proxies[0].debt(address(vaults[0])), 0);
-        assertEq(proxies[0].repaid(address(vaults[0])), 2);
+        assertEq(proxies[0].repaid(address(vaults[0])), priorRepaid + 2);
         proxies[0].deliver(address(vaults[0]), budget, payload, DEPLOYER);
         assertEq(_denial(0, SIMILAR).origin.txHash, bytes32(log.tx_hash));
+    }
+
+    function testProxySubtractsOverheadAndPaysOnlyAfterSuccessfulDelivery() public {
+        _seedKnown();
+        Vm.Log[] memory logs = _react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0));
+        (uint64 budget, bytes memory payload) = _callback(logs[1], 0, PoisonGuardVault.deny.selector);
+        address target = address(vaults[0]);
+        uint256 before = target.balance;
+        uint256 repaid = proxies[0].repaid(target);
+
+        proxies[0].setOverhead(budget);
+        vm.expectRevert(MockProxy.CallbackBudgetExhausted.selector);
+        proxies[0].deliver(target, budget, payload, DEPLOYER);
+        proxies[0].setOverhead(budget - 100_000);
+        vm.expectRevert();
+        proxies[0].deliver(target, budget, payload, DEPLOYER);
+        (bool active,) = vaults[0].denial(SIMILAR);
+        assertFalse(active);
+        assertEq(target.balance, before);
+        assertEq(proxies[0].repaid(target), repaid);
+
+        proxies[0].setOverhead(proxies[0].DEFAULT_OVERHEAD());
+        proxies[0].deliver(target, budget, payload, DEPLOYER);
+        _denial(0, SIMILAR);
+        uint256 fee = proxies[0].CALLBACK_FEE();
+        assertEq(target.balance, before - fee);
+        assertEq(proxies[0].repaid(target), repaid + fee);
+        assertEq(proxies[0].debt(target), 0);
     }
 
     function testGasReactMaxListLastMatchAndDenialCallback() public {
@@ -395,13 +524,13 @@ contract PoisonGuardTest is Test {
         PoisonGuardVault.Observation memory observation = _origin(log.tx_hash);
         observation.amount = 1;
         vm.prank(address(proxies[0]));
-        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, observation);
+        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, observation, 1);
         uint256 firstDenyGas = vm.snapshotGasLastCall("deny-first");
         assertLt(firstDenyGas, reactiveVm.CALLBACK_GAS());
         console2.log("deny, first active entry (nonzero amount)", firstDenyGas);
 
         vm.prank(address(proxies[0]));
-        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, observation);
+        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, observation, 1);
         console2.log("deny, exact replay", vm.snapshotGasLastCall("deny-replay"));
     }
 
@@ -409,7 +538,9 @@ contract PoisonGuardTest is Test {
         _fillTrustList();
         IReactive.LogRecord memory log = _transfer(0, UNKNOWN_TOKEN, OWNER, NEW, 0);
         reactiveVm.react(log);
-        console2.log("react at cap, no match", vm.snapshotGasLastCall("react-cap-miss"));
+        uint256 reactGas = vm.snapshotGasLastCall("react-cap-miss");
+        assertLt(reactGas, 900_000);
+        console2.log("react at cap, no match", reactGas);
 
         vm.prank(address(proxies[0]));
         vaults[0].syncTrust(DEPLOYER, KNOWN, true, 1);
@@ -528,7 +659,7 @@ contract PoisonGuardTest is Test {
         assertEq(uint256(log.topics[2]), uint160(address(vaults[index])));
         limit = uint64(uint256(log.topics[3]));
         assertGe(limit, 100_000);
-        assertLe(limit, 900_000);
+        assertEq(limit, reactiveVm.CALLBACK_GAS());
         payload = abi.decode(log.data, (bytes));
         assertEq(bytes4(payload), selector);
     }
@@ -537,10 +668,27 @@ contract PoisonGuardTest is Test {
         return PoisonGuardVault.Observation(bytes32(hash), hash, 0, address(token), chains[0]);
     }
 
+    function _lookalike(uint256 index) private pure returns (address) {
+        // Test indices occupy the interior four hex digits directly above the suffix.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return address(uint160(SIMILAR) + (uint160(index) << 16));
+    }
+
+    function _liftLog(uint256 route, address recipient) private returns (IReactive.LogRecord memory) {
+        vm.recordLogs();
+        vm.prank(OWNER);
+        vaults[route].lift(recipient);
+        IReactive.LogRecord memory log = _recordedLog(route);
+        assertEq(log.topic_0, uint256(DENIAL_LIFTED));
+        return log;
+    }
+
     function _directDeny(uint256 hash) private {
         PoisonGuardVault.Observation memory origin = _origin(hash);
         vm.prank(address(proxies[0]));
-        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, origin);
+        // Test hashes also provide the monotonically increasing generation.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        vaults[0].deny(DEPLOYER, SIMILAR, KNOWN, 1, origin, uint64(hash));
     }
 
     function _denial(uint256 index, address recipient) private view returns (PoisonGuardVault.Denial memory detail) {

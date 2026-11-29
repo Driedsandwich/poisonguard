@@ -9,6 +9,7 @@ interface VmDeploy {
     function envAddress(string calldata name) external view returns (address);
     function envUint(string calldata name) external view returns (uint256);
     function envOr(string calldata name, uint256 defaultValue) external view returns (uint256);
+    function addr(uint256 privateKey) external pure returns (address);
     function readFile(string calldata path) external view returns (string memory);
     function parseJsonAddress(string calldata json, string calldata key) external pure returns (address);
     function parseJsonUint(string calldata json, string calldata key) external pure returns (uint256);
@@ -54,10 +55,11 @@ contract DeployEndpoints is TestnetDeployment {
         uint256 delay = VM.envOr("DENIAL_DELAY_SECONDS", uint256(1 days));
         if (delay == 0 || delay > type(uint64).max - block.timestamp) revert InvalidSetting();
         address owner = VM.envAddress("OWNER_ADDRESS");
+        uint256 initialFunding = VM.envOr("VAULT_INITIAL_FUNDING", uint256(0));
 
         VM.startBroadcast(VM.envUint("DEPLOYER_PRIVATE_KEY"));
         book = new AddressBook(owner);
-        vault = new PoisonGuardVault(owner, proxy, uint64(delay), prefix, suffix);
+        vault = new PoisonGuardVault{value: initialFunding}(owner, proxy, uint64(delay), prefix, suffix);
         VM.stopBroadcast();
     }
 }
@@ -76,8 +78,9 @@ contract DeployReactive is TestnetDeployment {
         ];
 
         address owner = VM.envAddress("OWNER_ADDRESS");
+        uint256 initialFunding = VM.envOr("REACTIVE_INITIAL_FUNDING", uint256(0));
         VM.startBroadcast(VM.envUint("DEPLOYER_PRIVATE_KEY"));
-        reactive = new PoisonGuardReactive(owner, prefix, suffix, routes);
+        reactive = new PoisonGuardReactive{value: initialFunding}(owner, prefix, suffix, routes);
         VM.stopBroadcast();
     }
 

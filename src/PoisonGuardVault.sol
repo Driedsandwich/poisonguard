@@ -14,6 +14,8 @@ contract PoisonGuardVault is AbstractCallback {
     error InvalidConfiguration();
     error OwnerOnly();
     error DeniedRecipient(address recipient);
+    error LookalikeRecipient(address recipient, address matched);
+    error TrustMirrorOverCapacity();
     error InvalidRecipient();
     error TokenTransferFailed();
     error RecipientNotDenied(address recipient);
@@ -44,7 +46,7 @@ contract PoisonGuardVault is AbstractCallback {
         uint8 reason,
         uint64 liftAfter
     );
-    event DenialLifted(address indexed recipient);
+    event DenialLifted(address indexed recipient, uint64 indexed generation);
     event TrustMirrored(address indexed recipient, bool trusted, uint64 version);
 
     address public immutable owner;
@@ -53,18 +55,23 @@ contract PoisonGuardVault is AbstractCallback {
     uint64 public immutable denialDelay;
     uint8 public immutable prefixDigits;
     uint8 public immutable suffixDigits;
+    uint160 private immutable similarityMask;
 
     AddressSet.Set private deniedRecipients;
     AddressSet.Set private trustedRecipients;
     mapping(address => Denial) private denials;
     mapping(bytes32 => bool) private processedAlerts;
+    mapping(address => uint64) private latestDenialGeneration;
 
     uint64 public latestTrustVersion;
     uint64 public receivedTrustUpdates;
     mapping(uint64 => bool) private seenTrustUpdate;
     mapping(address => uint64) private recipientTrustVersion;
 
-    constructor(address owner_, address proxy, uint64 delay, uint8 prefix, uint8 suffix) AbstractCallback(proxy) {
+    constructor(address owner_, address proxy, uint64 delay, uint8 prefix, uint8 suffix)
+        payable
+        AbstractCallback(proxy)
+    {
         if (
             owner_ == address(0) || proxy == address(0) || delay == 0 || prefix == 0 || suffix == 0
                 || uint256(prefix) + suffix >= 40
@@ -75,6 +82,7 @@ contract PoisonGuardVault is AbstractCallback {
         denialDelay = delay;
         prefixDigits = prefix;
         suffixDigits = suffix;
+        similarityMask = AddressSet.similarityMask(prefix, suffix);
     }
 
     modifier onlyOwner() {
@@ -85,6 +93,11 @@ contract PoisonGuardVault is AbstractCallback {
     function send(address token, address to, uint256 amount) external onlyOwner {
         if (deniedRecipients.contains(to)) revert DeniedRecipient(to);
         if (to == address(0) || to == address(this) || to == owner) revert InvalidRecipient();
+        if (!trustedRecipients.contains(to)) {
+            if (trustedRecipients.entries.length > AddressSet.MAX_TRUSTED) revert TrustMirrorOverCapacity();
+            address matched = trustedRecipients.findSimilar(to, similarityMask);
+            if (matched != address(0)) revert LookalikeRecipient(to, matched);
+        }
         if (token == address(0) || token.code.length == 0) revert TokenTransferFailed();
 
         // A failed token call reverts this log with the rest of the send.
@@ -95,14 +108,19 @@ contract PoisonGuardVault is AbstractCallback {
         }
     }
 
-    function deny(address rvmId, address recipient, address matched, uint8 reason, Observation calldata origin)
-        external
-        authorizedSenderOnly
-        rvmIdOnly(rvmId)
-    {
+    function deny(
+        address rvmId,
+        address recipient,
+        address matched,
+        uint8 reason,
+        Observation calldata origin,
+        uint64 generation
+    ) external authorizedSenderOnly rvmIdOnly(rvmId) {
+        if (generation <= latestDenialGeneration[recipient]) return;
         bytes32 alert = keccak256(abi.encode(origin.chainId, origin.txHash, origin.logIndex));
         if (processedAlerts[alert]) return;
         processedAlerts[alert] = true;
+        latestDenialGeneration[recipient] = generation;
         if (deniedRecipients.contains(recipient)) return;
 
         // Unix timestamps fit in uint64 on the supported chains.
@@ -121,7 +139,7 @@ contract PoisonGuardVault is AbstractCallback {
         if (block.timestamp < liftAfter) revert DelayPending(liftAfter);
 
         deniedRecipients.remove(recipient);
-        emit DenialLifted(recipient);
+        emit DenialLifted(recipient, latestDenialGeneration[recipient]);
     }
 
     function syncTrust(address rvmId, address recipient, bool trusted, uint64 version)

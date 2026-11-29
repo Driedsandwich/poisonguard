@@ -12,7 +12,9 @@ contract DemoToken {
     uint256 public constant totalSupply = 100;
 
     mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
     event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
 
     constructor(address vault) {
         balanceOf[vault] = totalSupply;
@@ -20,10 +22,26 @@ contract DemoToken {
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
-        balanceOf[msg.sender] -= amount;
-        balanceOf[to] += amount;
-        emit Transfer(msg.sender, to, amount);
+        _transfer(msg.sender, to, amount);
         return true;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        _transfer(from, to, amount);
+        return true;
+    }
+
+    function _transfer(address from, address to, uint256 amount) private {
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
     }
 }
 
@@ -42,7 +60,9 @@ contract PrepareDemo is DemoFixture {
     function run() external returns (DemoToken token) {
         PoisonGuardVault vault = _vault();
         AddressBook book = AddressBook(VM.envAddress("DEMO_BOOK_ADDRESS"));
-        VM.startBroadcast(VM.envUint("OWNER_PRIVATE_KEY"));
+        uint256 ownerKey = VM.envUint("OWNER_PRIVATE_KEY");
+        if (VM.addr(ownerKey) != vault.owner() || book.owner() != vault.owner()) revert InvalidSetting();
+        VM.startBroadcast(ownerKey);
         token = new DemoToken(address(vault));
         book.setTrusted(KNOWN, true);
         VM.stopBroadcast();
@@ -60,8 +80,11 @@ contract TriggerDemo is DemoFixture {
         }
         if (!ready || token.totalSupply() != 100 || token.balanceOf(address(vault)) < 1) revert InvalidSetting();
 
-        VM.startBroadcast(VM.envUint("OWNER_PRIVATE_KEY"));
-        vault.send(address(token), SIMILAR, 1);
+        uint256 deployerKey = VM.envUint("DEPLOYER_PRIVATE_KEY");
+        address owner = vault.owner();
+        if (VM.addr(deployerKey) == owner) revert InvalidSetting();
+        VM.startBroadcast(deployerKey);
+        token.transferFrom(owner, SIMILAR, 0);
         VM.stopBroadcast();
     }
 }

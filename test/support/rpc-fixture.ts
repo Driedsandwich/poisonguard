@@ -50,8 +50,10 @@ function receipt(transactionHash: Hex, chainId: number) {
 
   const observation = { txHash: hash, logIndex: 3n, amount: 1n, token: owner, chainId: 84532n };
   if (transactionHash === reaction && chainId === config.reactive.chainId) {
+    if (process.env.FIXTURE_REACTION === 'unavailable') return null;
+    if (process.env.FIXTURE_REACTION === 'empty') return { ...summary, logs: [] };
     const payload = encodeFunctionData({
-      abi: vaultAbi, functionName: 'deny', args: [zeroAddress, similar, known, 2, observation],
+      abi: vaultAbi, functionName: 'deny', args: [zeroAddress, similar, known, 2, observation, 1n],
     });
     return {
       ...summary,
@@ -60,7 +62,7 @@ function receipt(transactionHash: Hex, chainId: number) {
         topics: encodeEventTopics({
           abi: callbackAbi,
           eventName: 'Callback',
-          args: { chainId: BigInt(endpoint.chainId), target: vault, gasLimit: 300_000n },
+          args: { chainId: BigInt(endpoint.chainId), target: vault, gasLimit: 1_000_000n },
         }),
         data: encodeAbiParameters([{ type: 'bytes' }], [payload]),
       })),
@@ -74,7 +76,7 @@ function receipt(transactionHash: Hex, chainId: number) {
   });
   const data = encodeAbiParameters(
     [{ type: 'uint64' }, { type: 'uint256' }, { type: 'uint8' }, { type: 'uint64' }],
-    [84532n, 3n, 2, 1_700_086_400n],
+    [84532n, process.env.FIXTURE_DIVERGENT_DENIAL === String(chainId) ? 4n : 3n, 2, 1_700_086_400n],
   );
   return { ...summary, logs: [{ address: vault, topics, data }] };
 }

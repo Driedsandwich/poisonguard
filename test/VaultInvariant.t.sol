@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
+import {POISON_GUARD_CALLBACK_GAS} from "../src/PoisonGuardReactive.sol";
 import {PoisonGuardVault} from "../src/PoisonGuardVault.sol";
 import {FixtureToken, MockProxy} from "./support/Transport.sol";
 
@@ -19,6 +20,7 @@ contract VaultHandler {
     constructor() {
         proxy = new MockProxy();
         vault = new PoisonGuardVault(address(this), address(proxy), 1 days, 4, 4);
+        VM.deal(address(vault), 1 ether);
         token = new FixtureToken();
     }
 
@@ -28,8 +30,8 @@ contract VaultHandler {
         PoisonGuardVault.Observation memory origin =
             PoisonGuardVault.Observation(bytes32(alert), alert, 0, address(token), 84532);
         bytes memory payload =
-            abi.encodeCall(PoisonGuardVault.deny, (address(0), recipient, address(0xDEAD), 1, origin));
-        proxy.deliver(address(vault), 300_000, payload, address(this));
+            abi.encodeCall(PoisonGuardVault.deny, (address(0), recipient, address(0xDEAD), 1, origin, uint64(alert)));
+        proxy.deliver(address(vault), POISON_GUARD_CALLBACK_GAS, payload, address(this));
     }
 
     function send(uint8 index, uint8 seed) external {

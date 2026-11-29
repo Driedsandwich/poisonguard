@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IReactive} from "reactive-lib/interfaces/IReactive.sol";
-import {ISystemContract} from "reactive-lib/interfaces/ISystemContract.sol";
+import {IPayer} from "reactive-lib/interfaces/IPayer.sol";
 
 abstract contract MockBilling {
     error OutstandingDebt(address beneficiary);
@@ -55,18 +55,34 @@ contract MockService is MockBilling {
 }
 
 contract MockProxy is MockBilling {
+    error CallbackBudgetExhausted();
+
+    uint64 public constant DEFAULT_OVERHEAD = 50_000;
+    uint256 public constant CALLBACK_FEE = 1;
+    uint64 private overheadOverride;
+
+    function setOverhead(uint64 overhead) external {
+        overheadOverride = overhead;
+    }
+
     function deliver(address target, uint64 gasLimit, bytes memory payload, address deployer) external {
         _requirePaid(target);
+        uint64 overhead = overheadOverride == 0 ? DEFAULT_OVERHEAD : overheadOverride;
+        if (gasLimit <= overhead) revert CallbackBudgetExhausted();
         require(payload.length >= 36, "callback first argument");
         assembly ("memory-safe") {
             mstore(add(payload, 36), deployer)
         }
-        (bool success, bytes memory result) = target.call{gas: gasLimit}(payload);
+        (bool success, bytes memory result) = target.call{gas: gasLimit - overhead}(payload);
         if (!success) {
             assembly ("memory-safe") {
                 revert(add(result, 32), mload(result))
             }
         }
+
+        // A fixed test fee exercises pay() and debt without assuming a live gas price.
+        debt[target] = CALLBACK_FEE;
+        try IPayer(payable(target)).pay(CALLBACK_FEE) {} catch {}
     }
 
     receive() external payable {

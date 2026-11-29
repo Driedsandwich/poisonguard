@@ -4,16 +4,19 @@ import {
   http,
   isAddress,
   parseAbi,
+  parseEventLogs,
   zeroAddress,
   type Address,
+  type Hex,
+  type Log,
 } from 'viem';
 
 import chains from '../config/chains.json' with { type: 'json' };
 
 export const endpoints = [
-  { ...chains.destinations.baseSepolia, name: 'Base Sepolia', vaultEnv: 'BASE_VAULT_ADDRESS', rpcEnv: 'BASE_SEPOLIA_RPC_URL' },
-  { ...chains.destinations.ethereumSepolia, name: 'Ethereum Sepolia', vaultEnv: 'ETHEREUM_VAULT_ADDRESS', rpcEnv: 'ETHEREUM_SEPOLIA_RPC_URL' },
-  { ...chains.destinations.unichainSepolia, name: 'Unichain Sepolia', vaultEnv: 'UNICHAIN_VAULT_ADDRESS', rpcEnv: 'UNICHAIN_SEPOLIA_RPC_URL' },
+  { ...chains.destinations.baseSepolia, name: 'Base Sepolia', vaultEnv: 'BASE_VAULT_ADDRESS', rpcEnv: 'BASE_SEPOLIA_RPC_URL', callbackEnv: 'BASE_CALLBACK_TX_HASH' },
+  { ...chains.destinations.ethereumSepolia, name: 'Ethereum Sepolia', vaultEnv: 'ETHEREUM_VAULT_ADDRESS', rpcEnv: 'ETHEREUM_SEPOLIA_RPC_URL', callbackEnv: 'ETHEREUM_CALLBACK_TX_HASH' },
+  { ...chains.destinations.unichainSepolia, name: 'Unichain Sepolia', vaultEnv: 'UNICHAIN_VAULT_ADDRESS', rpcEnv: 'UNICHAIN_SEPOLIA_RPC_URL', callbackEnv: 'UNICHAIN_CALLBACK_TX_HASH' },
 ] as const;
 
 export const vaultAbi = parseAbi([
@@ -29,7 +32,7 @@ export const vaultAbi = parseAbi([
   'function trustedPage(uint256 start, uint256 limit) view returns (address[])',
   'function deniedPage(uint256 start, uint256 limit) view returns (address[])',
   'function denial(address recipient) view returns (bool active, Denial detail)',
-  'function deny(address rvmId, address recipient, address matched, uint8 reason, Observation origin)',
+  'function deny(address rvmId, address recipient, address matched, uint8 reason, Observation origin, uint64 generation)',
   'event Denied(address indexed recipient, address indexed matched, bytes32 indexed originTxHash, uint64 originChainId, uint256 originLogIndex, uint8 reason, uint64 liftAfter)',
 ]);
 
@@ -48,6 +51,17 @@ export function env(name: string): string {
   const value = process.env[name];
   if (!value) throw new InputError(`Set ${name} in the environment.`);
   return value;
+}
+
+export function hashOf(name: string): Hex {
+  const value = env(name);
+  if (!/^0x[0-9a-fA-F]{64}$/.test(value)) throw new InputError(`Use a 32-byte hash in ${name}.`);
+  return value as Hex;
+}
+
+export function deniedEvents(logs: Log[], vault: Address) {
+  return parseEventLogs({ abi: vaultAbi, logs, eventName: 'Denied' })
+    .filter(({ address }) => address.toLowerCase() === vault.toLowerCase());
 }
 
 export function addressOf(value: string): Address {
@@ -98,7 +112,7 @@ async function vaultAt(endpoint: Endpoint) {
   }
   const client = await rpcClient(endpoint.rpcEnv, endpoint.chainId);
   const blockNumber = await client.getBlockNumber();
-  return { client, vault, contract: { abi: vaultAbi, address: vault, blockNumber } as const };
+  return { client, endpoint, vault, contract: { abi: vaultAbi, address: vault, blockNumber } as const };
 }
 
 type VaultSnapshot = Awaited<ReturnType<typeof vaultAt>>;
@@ -200,9 +214,30 @@ export async function checkRecipient(input: string) {
   return { recipient, decision, trustMirrorsAgree: consistent, observations };
 }
 
-export async function explain(input: string) {
+export async function explain(input: string, includeReceipts = false) {
   const recipient = addressOf(input);
-  const observations = await eachVault((snapshot) => detailFor(snapshot, recipient));
+  const observations = await eachVault(async (snapshot) => {
+    const detail = await detailFor(snapshot, recipient);
+    const { client, endpoint, vault } = snapshot;
+    if (!includeReceipts || !process.env[endpoint.callbackEnv]) return detail;
+
+    try {
+      const receipt = await client.getTransactionReceipt({ hash: hashOf(endpoint.callbackEnv) });
+      if (receipt.status !== 'success') throw new InputError(`${endpoint.callbackEnv} reverted.`);
+      const events = deniedEvents(receipt.logs, vault)
+        .filter(({ args }) => args.recipient.toLowerCase() === recipient.toLowerCase())
+        .map(({ args }) => ({
+          ...args,
+          ...overlap(recipient, args.matched),
+          explanation: reasons[args.reason] ?? 'Unrecognized reason code.',
+        }));
+      if (events.length === 0) throw new InputError(`${endpoint.callbackEnv} has no matching Denied event.`);
+      return { ...detail, deniedReceipt: { available: true, hash: receipt.transactionHash, events } };
+    } catch (error) {
+      const message = error instanceof InputError ? error.message : `Unable to read ${endpoint.callbackEnv}.`;
+      return { ...detail, deniedReceipt: { available: false, error: message } };
+    }
+  });
   return { recipient, observations };
 }
 
