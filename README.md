@@ -3,6 +3,24 @@ Reactive Network hackathon entry for **Set It and Forget It**.
 
 PoisonGuard watches ERC-20 transfer logs involving one wallet on Base Sepolia, Ethereum Sepolia and Unichain Sepolia. Address poisoning puts lookalike recipients in a wallet's history through zero-value transfers, dust or fabricated token logs. A vault checks its local copy of the trusted contacts before sending. When the detector on Lasna observes a lookalike, it requests a denial with the observation details for all three vaults. A read-only CLI and MCP server give people and agents the match and transaction evidence before they send.
 
+## Testnet run
+
+One run on 2026-11-29 UTC on Base Sepolia, Ethereum Sepolia, Unichain Sepolia and Reactive Lasna, with a 4+4 vault match. In the first loop the owner trusted a contact on Base Sepolia and the trust synced to all three vaults. In the second loop an unrelated account sent a zero-value `transferFrom` naming the owner and a hand-written look-alike of that contact, and the Lasna detector requested three `deny` callbacks. Two of the three callbacks were recorded as applied. The Ethereum Sepolia callback was delivered but the vault call failed with `CallbackFailure`: replaying the payload with `eth_estimateGas` needs 1,026,857 gas, above the 1,000,000 gas limit the detector requested. The run record lists this as a known issue: the deny callback gas limit must be raised for Ethereum Sepolia.
+
+| Step (loop 2, look-alike block) | Chain | Transaction |
+| --- | --- | --- |
+| Zero-value `transferFrom` on the demo token | Base Sepolia | `0xc0a20412…c9ba` |
+| Detector reaction, three `deny` callbacks requested | Lasna | `0xa011c9e1…121d` |
+| `deny` callback, look-alike added to the deny list | Base Sepolia | `0x2e531698…6db6` |
+| `deny` callback, look-alike added to the deny list | Unichain Sepolia | `0x56b849e4…24c2` |
+| `deny` callback delivered, vault call failed (`CallbackFailure`) | Ethereum Sepolia | `0x94dbeded…e2ed` |
+
+The first loop (trust sync) is recorded the same way: origin `0x08e97a89…169e`, Lasna reaction `0xb2496873…4d49`, and one confirmed trust-sync transaction per vault. The trusted contact is `0x123456000000000000000000000000000000aa55` and the look-alike is `0x1234ff000000000000000000000000000000aa55`. The run does not show protection for direct wallet sends that bypass the vault, or a 4+4 search by a real attacker.
+
+Records: [`deployments/DEMO_RUN_2026-11-30.md`](deployments/DEMO_RUN_2026-11-30.md) (full hashes and contract addresses) and [`deployments/lasna-omni.json`](deployments/lasna-omni.json) (deployment transactions).
+
+Demo video: https://youtu.be/kjzLnZzcmMI
+
 ## Why Reactive Network
 
 One `PoisonGuardReactive` contract on Reactive Network Omni keeps the contact list and evaluates logs from three chains. The Lasna system contract at `0x8888888888888888888888888888888888888888` invokes `react()` for matching subscriptions and routes the requested callbacks. The subscriptions, contact state and routing let a funded deployment run continuously without a separately hosted service. Each vault authenticates its local callback proxy and the immutable address of the Lasna detector.
@@ -165,7 +183,7 @@ Use the 2+2 stack deployed above. The demo uses two fixed example addresses and 
 | 1:35–2:15 | The vault simulation reverting and MCP `explain` showing the contact, digit counts and origin hash. |
 | 2:15–2:40 | The elapsed-time lift policy, the README instructions and the repo URL. |
 
-For submission, publish the repo, contract addresses, origin/reaction/destination transaction hashes, and a video under three minutes. Live deployment, receipt collection and recording are pending. The 2+2 fixture uses static addresses, so there is no CREATE2 search timing.
+The testnet run recorded in [`deployments/DEMO_RUN_2026-11-30.md`](deployments/DEMO_RUN_2026-11-30.md) lists the contract addresses and the origin, reaction and destination transaction hashes (see Testnet run above). It used a 4+4 vault match with a hand-written look-alike, not the 2+2 fixture described here. The 2+2 fixture uses static addresses, so there is no CREATE2 search timing.
 
 ## CLI and MCP
 
