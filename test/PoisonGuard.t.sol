@@ -484,6 +484,39 @@ contract PoisonGuardTest is Test {
         assertEq(_denial(0, SIMILAR).liftAfter, start + 2 * DELAY);
     }
 
+    function testRepeatedUntrustReachesVaultThatMissedTheFirstUpdate() public {
+        _seedKnown();
+        Vm.Log[] memory missed = _react(_bookLog(0, KNOWN, false));
+        _deliverExcept(missed, PoisonGuardVault.syncTrust.selector, 1);
+        assertEq(vaults[1].trustedPage(0, 1)[0], KNOWN);
+
+        _deliverAll(_react(_bookLog(0, KNOWN, false)), PoisonGuardVault.syncTrust.selector);
+        assertFalse(reactive.isTrusted(KNOWN));
+        for (uint256 i; i < vaults.length; ++i) assertEq(vaults[i].trustedPage(0, 64).length, 0);
+    }
+
+    function testOwnerCanRequestDenialAgainAfterAVaultMissedIt() public {
+        _seedKnown();
+        Vm.Log[] memory missed = _react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0));
+        _deliverExcept(missed, PoisonGuardVault.deny.selector, 1);
+        assertEq(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0)).length, 0);
+
+        vm.expectRevert(PoisonGuardReactive.OwnerOnly.selector);
+        reactive.rearmDenial(SIMILAR);
+        vm.prank(OWNER);
+        reactive.rearmDenial(SIMILAR);
+        _deliverAll(_react(_transfer(0, UNKNOWN_TOKEN, OWNER, SIMILAR, 0)), PoisonGuardVault.deny.selector);
+        token.mint(address(vaults[1]), 1);
+        vm.expectRevert(abi.encodeWithSelector(PoisonGuardVault.DeniedRecipient.selector, SIMILAR));
+        vm.prank(OWNER);
+        vaults[1].send(address(token), SIMILAR, 1);
+    }
+
+    function testCallbackGasCoversTheRecordedEthereumSepoliaDenial() public view {
+        // The 2026-11-29 run needed 1,026,857 gas on Ethereum Sepolia.
+        assertGt(reactive.CALLBACK_GAS(), 1_026_857);
+    }
+
     function testTrustMirrorExposesGapAndRejectsOlderStateForSameRecipient() public {
         vm.startPrank(address(proxies[0]));
         vaults[0].syncTrust(address(reactive), KNOWN, false, 2);
@@ -707,6 +740,14 @@ contract PoisonGuardTest is Test {
     function _deliverAll(Vm.Log[] memory logs, bytes4 selector) private {
         assertEq(logs.length, selector == PoisonGuardVault.deny.selector ? 5 : 4);
         for (uint256 i; i < chains.length; ++i) {
+            (uint64 budget, bytes memory payload) = _callback(logs[i + 1], i, selector);
+            proxies[i].deliver(address(vaults[i]), budget, payload, address(reactive));
+        }
+    }
+
+    function _deliverExcept(Vm.Log[] memory logs, bytes4 selector, uint256 lost) private {
+        for (uint256 i; i < chains.length; ++i) {
+            if (i == lost) continue;
             (uint64 budget, bytes memory payload) = _callback(logs[i + 1], i, selector);
             proxies[i].deliver(address(vaults[i]), budget, payload, address(reactive));
         }
