@@ -6,7 +6,8 @@ import {ISystemContract} from "@reactive/src/interfaces/ISystemContract.sol";
 import {AddressSet} from "./AddressSet.sol";
 import {PoisonGuardVault} from "./PoisonGuardVault.sol";
 
-uint64 constant POISON_GUARD_CALLBACK_GAS = 1_000_000;
+// Ethereum Sepolia needed 1,026,857 gas for deny() in the 2026-11-29 run.
+uint64 constant POISON_GUARD_CALLBACK_GAS = 2_000_000;
 
 contract PoisonGuardReactive is AbstractReactive {
     using AddressSet for AddressSet.Set;
@@ -135,6 +136,11 @@ contract PoisonGuardReactive is AbstractReactive {
         _coverDebt();
     }
 
+    /// @notice Lets the next observation request denials again after a vault missed the first ones.
+    function rearmDenial(address recipient) external onlyOwner {
+        denialStates[recipient].pendingOrActive = false;
+    }
+
     function isTrusted(address recipient) external view returns (bool) {
         return trustedRecipients.contains(recipient);
     }
@@ -219,8 +225,11 @@ contract PoisonGuardReactive is AbstractReactive {
         previous.logIndex = log.logIndex;
         previous.seen = true;
 
+        bool known = trustedRecipients.contains(recipient) == trusted;
         manuallyUntrusted[recipient] = !trusted;
-        _changeTrust(recipient, trusted);
+        // Repeating an explicit owner instruction resends it to vaults that missed the first callback.
+        if (known) _publishTrust(recipient, trusted);
+        else _changeTrust(recipient, trusted);
     }
 
     function _changeTrust(address recipient, bool trusted) private {
@@ -234,7 +243,10 @@ contract PoisonGuardReactive is AbstractReactive {
         } else {
             trustedRecipients.remove(recipient);
         }
+        _publishTrust(recipient, trusted);
+    }
 
+    function _publishTrust(address recipient, bool trusted) private {
         uint64 version = ++trustVersion;
         emit TrustChanged(recipient, trusted, version);
         _fanOut(abi.encodeCall(PoisonGuardVault.syncTrust, (address(0), recipient, trusted, version)));
