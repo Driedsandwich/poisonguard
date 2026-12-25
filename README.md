@@ -96,7 +96,7 @@ Measured locally with Forge 1.10.0 and Solidity 0.8.29, optimizer 200 runs, usin
 | `syncTrust()` adding the first mirrored entry | 159,131 |
 
 ```sh
-forge test --use "$PWD/.tools/solc-0.8.29" --offline --isolate --color never --match-test testGas -vv
+forge test --isolate --color never --match-test testGas -vv
 ```
 
 Each callback requests a 2,000,000 gas limit. The destination receives the remaining budget after proxy overhead, and billing uses gas consumed. The benchmark checks the 900,000 gas limit for the measured `react()` paths. Live receipt gas and end-to-end latency are unverified.
@@ -105,11 +105,13 @@ Each callback requests a 2,000,000 gas limit. The destination receives the remai
 
 `config/chains.json` records the network IDs, destination callback proxies, Lasna system contract and Base/Ethereum Sepolia lREACT faucets. This stack deploys the detector on Lasna (5318007) and one AddressBook and vault on each of Base Sepolia (84532), Ethereum Sepolia (11155111) and Unichain Sepolia (1301).
 
-1. Run `./script/bootstrap.sh` from the repo root and put Foundry and `jq` on `PATH`. Export the four RPC URLs and the dedicated `DEPLOYER_PRIVATE_KEY` from `config/env.sample`. Fund that signer with native testnet tokens on all four chains. Set `OWNER_ADDRESS` to the monitored wallet and `OWNER_PRIVATE_KEY` to its key. The owner sends the route setup transaction on Lasna and runs the later address-book and vault operations on the relevant destination chains.
+1. Run `./script/bootstrap.sh` from the repo root and put Foundry and `jq` on `PATH`. Export the four RPC URLs and the dedicated `DEPLOYER_PRIVATE_KEY` from `config/env.sample`. Fund that signer with native testnet tokens on all four chains. Before you deploy, also fund the `OWNER_ADDRESS` wallet: it needs lREACT on Lasna, where the script sends `setVaults` from it, and native tokens on each destination chain where it sends transactions. For the demo, the deployer and the owner must be different wallets. Set `OWNER_ADDRESS` to the monitored wallet and `OWNER_PRIVATE_KEY` to its key. Use a throwaway testnet wallet that holds no real assets as the monitored wallet: the deployment script reads this private key from the environment and passes it to `cast` on the command line. The owner sends the route setup transaction on Lasna and runs the later address-book and vault operations on the relevant destination chains.
 2. Set `BASE_LEARN_ABOVE`, `ETHEREUM_LEARN_ABOVE` and `UNICHAIN_LEARN_ABOVE` in raw token units. Setting a threshold to zero learns from positive amounts. Set `REACTIVE_INITIAL_FUNDING` in wei of lREACT and `VAULT_INITIAL_FUNDING` in wei of each destination chain's native token. Both funding amounts must be positive. The default similarity rule is 4+4 digits and the default denial delay is 86400 seconds. Set `PREFIX_DIGITS=2` and `SUFFIX_DIGITS=2` for the submission demo.
 3. Run the deployment script. For a workspace-local compiler, export `SOLC_PATH="$PWD/.tools/solc-0.8.29"` first. Lasna sends default to `LASNA_GAS_PRICE=100gwei`. Set `REACTIVE_DEPLOY_GAS_LIMIT` if Lasna gas estimation fails and you have a suitable deployment limit.
 
    ```sh
+   # A fresh clone carries the record of the run above. Set it aside before your first deployment.
+   mv -n deployments/lasna-omni.json deployments/lasna-omni.recorded.json
    ./script/deploy-omni.sh
    ```
 
